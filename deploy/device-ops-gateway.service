@@ -1,0 +1,41 @@
+# 设备操作网关常驻服务（用户服务模板）
+#
+# 安装前必须把下面所有占位路径换成这台机器上、位于 Agent 工作区之外的绝对路径。
+# 不要在本文件写密钥、令牌或口令，也不要写入特定主机名、端口、指纹或密钥路径。
+# data_dir 与密钥路径只写在本机配置目录的 gateway.yaml / devices.yaml 里，不要写进仓库里的本模板。
+#
+# 占位符（复制到本机安装位置后再替换，不要把真实路径提交回仓库）：
+#   程序目录：/REPLACE/WITH/ABSOLUTE/GATEWAY/INSTALL/DIR
+#   配置目录：/REPLACE/WITH/ABSOLUTE/CONFIG/DIR
+#   工作区根：/REPLACE/WITH/ABSOLUTE/AGENT/WORKSPACE/ROOT
+#   数据目录写在本机 gateway.yaml 的 data_dir，不要写进本文件
+#   工作区根必须是当前系统可打开的绝对路径，且不得包含配置、数据或密钥目录
+#
+# 用户服务示例：
+#   mkdir -p ~/.config/systemd/user
+#   复制本文件并改好 ExecStart / WorkingDirectory 以及 --workspace-root
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now device-ops-gateway.service
+#   如需登录后仍保持运行：loginctl enable-linger "$USER"
+#
+# Agent（WorkBuddy / Cursor）的 MCP 启动命令应改为：
+#   python -m gateway.mcp_forward --config-dir /REPLACE/WITH/ABSOLUTE/CONFIG/DIR --workspace-root /REPLACE/WITH/ABSOLUTE/AGENT/WORKSPACE/ROOT
+# 不要再直接拉起一份完整网关去抢锁。
+
+[Unit]
+Description=Device ops gateway (resident)
+After=default.target
+
+[Service]
+Type=simple
+WorkingDirectory=/REPLACE/WITH/ABSOLUTE/GATEWAY/INSTALL/DIR
+# 将 --workspace-root 换成这台机器上真实的 Agent 工作区绝对路径。
+ExecStart=/REPLACE/WITH/ABSOLUTE/GATEWAY/INSTALL/DIR/.venv/bin/python -m gateway --config-dir /REPLACE/WITH/ABSOLUTE/CONFIG/DIR --workspace-root /REPLACE/WITH/ABSOLUTE/AGENT/WORKSPACE/ROOT --service
+StandardInput=null
+StandardOutput=journal
+StandardError=journal
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

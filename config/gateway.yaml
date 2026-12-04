@@ -1,0 +1,30 @@
+# 示例配置，仅说明字段写法。进程不得把仓库内的 config/ 当作真实 --config-dir。
+# 真实 data_dir 必须是工作区外的绝对路径。
+data_dir: "D:/device-ops-data"
+approval_ttl_seconds: 180
+poll_interval_seconds: 60
+stale_after_seconds: 180
+max_snapshot_age_seconds: 300
+status_history_hours: 24
+history_max_points: 1000
+ssh_connect_timeout_seconds: 10
+ssh_keepalive_seconds: 30
+ssh_idle_close_seconds: 120
+default_command_timeout_seconds: 15
+lock_wait_seconds: 30
+max_output_bytes: 65536
+max_command_chars: 256
+log_default_lines: 200
+log_max_lines: 500
+ssh_reads_per_minute: 8
+approval_refresh_per_minute: 6
+local_reads_per_minute: 60
+max_pending_requests: 10
+approval_listen: "127.0.0.1:8765"
+audit_retain_days: 30
+control_retain_days: 30
+data_dir_max_bytes: 1073741824
+disk_free_min_bytes: 268435456
+repeated_error_log_interval_seconds: 300
+nonce_ttl_seconds: 300
+session_ttl_seconds: 43200

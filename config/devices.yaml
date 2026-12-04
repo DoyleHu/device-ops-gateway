@@ -1,0 +1,14 @@
+# 示例配置。主机地址、账号与密钥路径均为占位，不能用于连接真实设备。
+# identity_file 与 control_identity_file 必须是工作区外的绝对路径，密钥不进仓库。
+# 本示例 profile 含控制操作，因此必须同时写控制账号与控制密钥。
+devices:
+  - alias: line-a-controller
+    host: 192.0.2.10
+    port: 22
+    username: ops-read
+    identity_file: "D:/device-ops-secrets/line-a-controller.key"
+    control_username: ops-control
+    control_identity_file: "D:/device-ops-secrets/line-a-controller-control.key"
+    host_key_fingerprint: "SHA256:待接入时填入"
+    profile: controller-v1
+    enabled: true

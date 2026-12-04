@@ -1,0 +1,94 @@
+# 示例 profile，只说明字段怎么写，不是生产动作，不得用于真实控制。
+# 第 19 节已于 2026-11-29 将生产 status 的 format 定为 json；只读生产草稿写在仓库之外。本文件仍只作格式示例，不是生产 profile。
+# move-home、set-speed 只说明字段怎么写，不是生产动作。
+# 示例使用 --output，不用 --format。
+name: controller-v1
+operations:
+  - id: status
+    kind: read
+    source: ssh
+    summary: 当前状态
+    mode: cli
+    command: "status --output kv"
+    format: kv
+    freshness: cache_or_live
+    timeout_seconds: 10
+
+  - id: logs
+    kind: read
+    source: ssh
+    summary: 读取指定日志的末尾
+    mode: cli
+    command: "log show {log_id} --lines {lines}"
+    freshness: live_only
+    timeout_seconds: 15
+    params:
+      - name: log_id
+        type: enum
+        values: [app, kernel]
+      - name: lines
+        type: int
+        min: 1
+        max: 500
+        default: 200
+      - name: contains
+        type: gateway_filter
+        max_length: 64
+
+
+  # 以下 logs-history 只是格式示例，不是生产命令，不得写入生产 profile，不得用于真机。
+  # 生产命令、枚举与超时以规格第 19 节为准。
+  - id: logs-history
+    kind: read
+    source: ssh
+    summary: 按时间查询指定日志
+    mode: cli
+    command: "log show {log_id} --since {since_utc} --until {until_utc} --lines {lines}"
+    freshness: live_only
+    timeout_seconds: 15
+    params:
+      - name: log_id
+        type: enum
+        values: [app, kernel]
+      - name: minutes
+        type: int
+        min: 1
+        max: 43200
+      - name: since_utc
+        type: int
+        min: 0
+        max: 4102444800000
+      - name: until_utc
+        type: int
+        min: 0
+        max: 4102444800000
+      - name: lines
+        type: int
+        min: 1
+        max: 500
+        default: 200
+      - name: contains
+        type: gateway_filter
+        max_length: 64
+
+  - id: move-home
+    kind: control
+    source: ssh
+    summary: 将执行机构回到原点
+    mode: cli
+    command: "motion home"
+    timeout_seconds: 30
+    params: []
+
+  - id: set-speed
+    kind: control
+    source: ssh
+    summary: 设置进给速度
+    mode: cli
+    command: "motion speed {speed}"
+    timeout_seconds: 10
+    params:
+      - name: speed
+        type: int
+        min: 1
+        max: 100
