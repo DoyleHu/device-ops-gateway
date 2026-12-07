@@ -51,8 +51,8 @@ TOOL_ERRORS = frozenset(
         "timeout",
         "parse_error",
         "not_found",
-        # 读操作：命令已写出且设备非零退出。冻结 0.4.7 第 10.6 节表未列读侧
-        # exec_failed；见工作区修订说明草稿。不得把空 stdout 做成成功空窗。
+        # 读操作：命令已写出且设备非零退出。冻结 0.4.8 第 10.6、15 节正式列入读侧
+        # exec_failed。不得把空 stdout 做成成功空窗；不得把设备 stderr/stdout 原文回给模型。
         "exec_failed",
     }
 )

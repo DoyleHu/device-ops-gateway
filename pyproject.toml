@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "device-ops-gateway"
-version = "0.4.7"
-description = "工业嵌入式设备操作网关（已实现到阶段 4：审批入口，并纳入 0.4.7 只读 logs-history）"
+version = "0.4.8"
+description = "工业嵌入式设备操作网关（已实现到阶段 4：审批入口，并纳入 0.4.8 只读 logs-history 与读侧 exec_failed）"
 requires-python = ">=3.11"
 dependencies = [
     "mcp",

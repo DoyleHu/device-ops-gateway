@@ -177,7 +177,7 @@ def format_logs_history(
 ) -> HistoryParseSuccess | str:
     """整理设备输出。失败返回 ``parse_error`` 字符串，成功返回结构。
 
-    不用本地时钟填补。不排序后再算边界。不静默丢行后当成功。
+    不用本地时钟填补。不排序后再算边界。不静默丢行后当成功。行时间必须落在半开窗口 [since_utc, until_utc) 内。
     """
 
     # 去掉末尾空行后再按行处理；允许空正文。
@@ -202,6 +202,9 @@ def format_logs_history(
         if item is None:
             return "parse_error"
         if previous_ms is not None and item.timestamp_ms < previous_ms:
+            return "parse_error"
+        # 半开窗口 [since_utc, until_utc)：落在 until_utc 当毫秒或早于 since_utc 的行不得静默纳入。
+        if item.timestamp_ms < since_utc or item.timestamp_ms >= until_utc:
             return "parse_error"
         previous_ms = item.timestamp_ms
         parsed.append(item)

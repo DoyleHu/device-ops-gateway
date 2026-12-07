@@ -1,4 +1,4 @@
-"""0.4.7 logs-history：参数互斥、毫秒换算、截断过滤、parse_error 与 coverage。
+"""0.4.8 logs-history：参数互斥、毫秒换算、截断过滤、parse_error、窗口外行与启动校验。
 
 使用临时目录和 127.0.0.1 假 SSH，不对真机发令，不宣称 15 秒已经够用。
 """
@@ -86,6 +86,39 @@ def test_format_unordered_is_parse_error_and_does_not_sort() -> None:
         text, since_utc=older, until_utc=newer + 1, lines_requested=10, max_output_bytes=65536,
         contains=None, already_truncated=False,
     ) == "parse_error"
+
+
+def test_format_line_at_until_utc_is_parse_error() -> None:
+    """半开窗口 [since, until)：落在 until_utc 当毫秒的行不属于本窗口。"""
+    since_utc, until_utc = 1_700_000_000_000, 1_700_000_000_500
+    text = _lines((until_utc, "on-until"))
+    assert format_logs_history(
+        text, since_utc=since_utc, until_utc=until_utc, lines_requested=10, max_output_bytes=65536,
+        contains=None, already_truncated=False,
+    ) == "parse_error"
+
+
+def test_format_line_before_since_utc_is_parse_error() -> None:
+    since_utc, until_utc = 1_700_000_000_100, 1_700_000_000_500
+    text = _lines((since_utc - 1, "too-old"))
+    assert format_logs_history(
+        text, since_utc=since_utc, until_utc=until_utc, lines_requested=10, max_output_bytes=65536,
+        contains=None, already_truncated=False,
+    ) == "parse_error"
+
+
+def test_format_line_at_since_utc_is_kept() -> None:
+    """since_utc 当毫秒属于窗口内，应成功。"""
+    since_utc, until_utc = 1_700_000_000_100, 1_700_000_000_500
+    text = _lines((since_utc, "on-since"), (until_utc - 1, "before-until"))
+    result = format_logs_history(
+        text, since_utc=since_utc, until_utc=until_utc, lines_requested=10, max_output_bytes=65536,
+        contains=None, already_truncated=False,
+    )
+    assert result != "parse_error"
+    assert hist_line(since_utc, "on-since") in result.text
+    assert hist_line(until_utc - 1, "before-until") in result.text
+    assert result.truncated is False
 
 
 def test_format_truncated_without_timestamp_is_parse_error() -> None:
@@ -395,6 +428,52 @@ def test_catalog_rejects_default_on_time_params(tmp_path: Path) -> None:
             param["default"] = 1
     config_dir = write_config_tree(tmp_path, profile=profile)
     with pytest.raises(ConfigError, match="不得声明 default"):
+        load_config(config_dir)
+
+
+def test_catalog_rejects_logs_history_kind_control(tmp_path: Path) -> None:
+    profile = default_profile_dict()
+    hist = next(op for op in profile["operations"] if op["id"] == "logs-history")
+    hist["kind"] = "control"
+    # 控制操作不得声明 freshness，也不得带 gateway_filter；去掉后仍应因 kind 不是 read 而失败
+    hist.pop("freshness", None)
+    hist["params"] = [p for p in hist["params"] if p.get("type") != "gateway_filter"]
+    config_dir = write_config_tree(tmp_path, profile=profile)
+    with pytest.raises(ConfigError, match="logs-history 必须 kind: read"):
+        load_config(config_dir)
+
+
+def test_catalog_rejects_short_minutes_max(tmp_path: Path) -> None:
+    profile = default_profile_dict()
+    hist = next(op for op in profile["operations"] if op["id"] == "logs-history")
+    for param in hist["params"]:
+        if param["name"] == "minutes":
+            param["max"] = 43199
+    config_dir = write_config_tree(tmp_path, profile=profile)
+    with pytest.raises(ConfigError, match="minutes.max 不得短于 43200"):
+        load_config(config_dir)
+
+
+def test_catalog_rejects_short_since_utc_max(tmp_path: Path) -> None:
+    profile = default_profile_dict()
+    hist = next(op for op in profile["operations"] if op["id"] == "logs-history")
+    for param in hist["params"]:
+        if param["name"] == "since_utc":
+            # 约 30 天的毫秒数，短到规格所说会溢出的上限
+            param["max"] = 30 * 24 * 60 * 60 * 1000
+    config_dir = write_config_tree(tmp_path, profile=profile)
+    with pytest.raises(ConfigError, match="since_utc.max 不得短于 4102444800000"):
+        load_config(config_dir)
+
+
+def test_catalog_rejects_short_until_utc_max(tmp_path: Path) -> None:
+    profile = default_profile_dict()
+    hist = next(op for op in profile["operations"] if op["id"] == "logs-history")
+    for param in hist["params"]:
+        if param["name"] == "until_utc":
+            param["max"] = 4102444799999
+    config_dir = write_config_tree(tmp_path, profile=profile)
+    with pytest.raises(ConfigError, match="until_utc.max 不得短于 4102444800000"):
         load_config(config_dir)
 
 

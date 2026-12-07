@@ -23,6 +23,10 @@ from gateway.validate import (
 STATUS_ID = "status"
 STATUS_HISTORY_ID = "status-history"
 LOGS_HISTORY_ID = "logs-history"
+# 规格第 10.3 节建议的时间上限：minutes.max 不得短于 43200；
+# since_utc / until_utc 的 max 不得短到 30 天就溢出，建议至少 4102444800000。
+LOGS_HISTORY_MINUTES_MAX_MIN = 43200
+LOGS_HISTORY_UTC_MAX_MIN = 4102444800000
 RESERVED_IDS = frozenset({STATUS_ID, STATUS_HISTORY_ID})
 
 READ_PARAM_TYPES = frozenset({"enum", "int", "gateway_filter"})
@@ -361,6 +365,8 @@ def _parse_operation(raw: Any, *, prefix: str) -> Operation:
         params.append(spec)
 
     if op_id == LOGS_HISTORY_ID:
+        if kind != "read":
+            raise ConfigError(f"{prefix} 的 logs-history 必须 kind: read")
         if freshness != "live_only":
             raise ConfigError(f"{prefix} 的 logs-history 必须 freshness: live_only")
         by_name = {item.name: item for item in params}
@@ -370,6 +376,19 @@ def _parse_operation(raw: Any, *, prefix: str) -> Operation:
                 raise ConfigError(f"{prefix} 的 logs-history 必须声明整数参数 {required}，并写明 min 和 max")
             if item.has_default:
                 raise ConfigError(f"{prefix} 的 {required} 不得声明 default；省略不能当成 0")
+            if item.max is None:
+                raise ConfigError(f"{prefix} 的 logs-history 必须声明整数参数 {required}，并写明 min 和 max")
+        minutes_item = by_name["minutes"]
+        if minutes_item.max < LOGS_HISTORY_MINUTES_MAX_MIN:
+            raise ConfigError(
+                f"{prefix} 的 minutes.max 不得短于 {LOGS_HISTORY_MINUTES_MAX_MIN}（规格第 10.3 节）"
+            )
+        for required in ("since_utc", "until_utc"):
+            item = by_name[required]
+            if item.max < LOGS_HISTORY_UTC_MAX_MIN:
+                raise ConfigError(
+                    f"{prefix} 的 {required}.max 不得短于 {LOGS_HISTORY_UTC_MAX_MIN}（规格第 10.3 节，避免短到 30 天就溢出）"
+                )
         adjusted: list[ParamSpec] = []
         for item in params:
             if item.name == "minutes":
