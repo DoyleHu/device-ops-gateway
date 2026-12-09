@@ -2,7 +2,7 @@
 
 在到期扫描或轮询回合中执行，不得放在批准、拒绝、确认、建单或控制执行的同步路径上。
 转接进程不负责回收。容量告警只写审计与 gateway.log，不写 MCP stdout 或工具返回体。
-始终追加最新 status_history，不得因用量超限而停写。
+0.4.9：成功的按需 status 仍须能更新当前短缓存；不得因用量超限而停写当前快照。本地 status_history 不再当真源。
 """
 
 from __future__ import annotations
@@ -101,7 +101,7 @@ class PollLogDecision:
 
 
 class PollErrorLimiter:
-    """按 (alias, reason) 压缩重复轮询失败日志。不用于控制单生命周期审计。"""
+    """按 (alias, reason) 压缩重复按需状态读/审批补读失败日志（规格第 14.2 节）。不用于控制单生命周期审计。"""
 
     def __init__(self, interval_seconds: int, now_fn: Callable[[], int]) -> None:
         self._interval = interval_seconds
@@ -178,7 +178,8 @@ class CapacityGuardian:
 
     async def run_daily_retention(self) -> None:
         now = self._now()
-        await self._store.prune_all_history(now, self._gateway.status_history_hours)
+        # 0.4.9：清理遗留本地历史（非查询真源），不再按 status_history_hours 保留。
+        await self._store.clear_legacy_status_history()
         await self._store.prune_finished_controls(now, self._gateway.control_retain_days)
         self._audit._apply_retention()
         self._runtime_log.prune_expired()
@@ -204,8 +205,8 @@ class CapacityGuardian:
                 break
         if not self.usage().over_soft:
             return
-        # 步骤 3：较老 status_history 就地抽样，最近 3 小时全量。
-        await self._store.downsample_old_history(self._now(), self._gateway.history_max_points)
+        # 步骤 3：清理遗留本地 status_history（已非查询真源），不得抽空当前快照。
+        await self._store.clear_legacy_status_history()
         if not self.usage().over_soft:
             return
         # 步骤 4：超期已结束单，再清大字段，再从早到晚删未满保留期的已结束单。
@@ -223,12 +224,10 @@ class CapacityGuardian:
         while self.usage().over_soft:
             if not self._retire_oldest_audit_day():
                 break
-        # 若仍超硬上限或预留不足：继续从旧到新，不得停写历史。
+        # 若仍超硬上限或预留不足：继续从旧到新，不得停写当前短缓存快照。
         while self.usage().over_hard:
             progressed = False
             if self._delete_oldest_log_archive():
-                progressed = True
-            elif await self._store.trim_oldest_history_beyond_recent(self._now(), limit=50) > 0:
                 progressed = True
             elif await self._store.clear_finished_control_payloads() > 0:
                 progressed = True
@@ -310,13 +309,16 @@ def write_poll_decisions(
     audit: AuditLog,
     runtime_log: RuntimeLog,
 ) -> None:
+    """写出按需状态读失败的限流记录。event=status_read（0.4.9，原 poll）。"""
+
     for item in decisions:
         audit.append(
-            "poll",
+            "status_read",
             alias=item.alias,
             result=item.reason,
             suppressed_count=item.suppressed_count,
         )
         runtime_log.write(
-            f"poll failed alias={item.alias} error={item.reason} suppressed_count={item.suppressed_count}"
+            f"status_read failed alias={item.alias} error={item.reason} "
+            f"suppressed_count={item.suppressed_count}"
         )

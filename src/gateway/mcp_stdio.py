@@ -103,7 +103,7 @@ def build_mcp_server_from_dispatch(dispatch: DispatchFn) -> MCPServer:
 
     @server.tool(
         name="read_device",
-        description="执行已登记的读操作。status 默认读本地缓存；logs 仅 live；status-history 只读本地历史。",
+        description="执行已登记的读操作。status 默认读短缓存；logs / logs-history / status-history 仅 live（查设备）。",
         structured_output=True,
     )
     async def read_device(

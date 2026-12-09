@@ -17,21 +17,18 @@ from gateway.capacity import (
 )
 from gateway.config import parse_gateway_yaml
 from gateway.runtime_log import RuntimeLog
-from gateway.store import RECENT_HISTORY_SECONDS, Store, control_end_time
+from gateway.store import Store, control_end_time
 
 
 def _gw(data_dir: Path, **overrides):
     raw = {
         "data_dir": str(data_dir),
-        "poll_interval_seconds": 60,
         "stale_after_seconds": 180,
         "max_snapshot_age_seconds": 300,
         "data_dir_max_bytes": 200_000,
         "disk_free_min_bytes": 0,
         "control_retain_days": 30,
         "repeated_error_log_interval_seconds": 300,
-        "status_history_hours": 24,
-        "history_max_points": 1000,
         "audit_retain_days": 30,
     }
     raw.update(overrides)
@@ -43,10 +40,9 @@ def _clock(ts: int):
 
 
 @pytest.mark.asyncio
-async def test_new_keys_and_poll_defaults() -> None:
-    # 用绝对路径占位；parse 不创建目录。
+async def test_new_keys_and_short_cache_defaults() -> None:
+    # 用绝对路径占位；parse 不创建目录。0.4.9：无 poll_interval / history_max / status_history_hours。
     cfg = parse_gateway_yaml({"data_dir": "/tmp/device-ops-capacity-defaults-not-used"})
-    assert cfg.poll_interval_seconds == 60
     assert cfg.stale_after_seconds == 180
     assert cfg.max_snapshot_age_seconds == 300
     assert cfg.data_dir_max_bytes == 1073741824
@@ -54,9 +50,11 @@ async def test_new_keys_and_poll_defaults() -> None:
     assert cfg.control_retain_days == 30
     assert cfg.repeated_error_log_interval_seconds == 300
     assert cfg.approval_ttl_seconds == 180
-    assert cfg.status_history_hours == 24
     assert cfg.audit_retain_days == 30
     assert cfg.ssh_keepalive_seconds == 30
+    assert not hasattr(cfg, "poll_interval_seconds")
+    assert not hasattr(cfg, "history_max_points")
+    assert not hasattr(cfg, "status_history_hours")
 
 
 @pytest.mark.parametrize(
@@ -71,7 +69,7 @@ async def test_new_keys_and_poll_defaults() -> None:
         ("control_retain_days", True),
         ("repeated_error_log_interval_seconds", 0),
         ("repeated_error_log_interval_seconds", True),
-        ("stale_after_seconds", 179),  # 默认 poll=60 时 179 < 180
+        ("stale_after_seconds", 300),  # 300 >= max_snapshot_age 默认 300，不满足 >
     ],
 )
 def test_new_integer_keys_and_stale_inequality_rejected(field: str, value: object) -> None:
@@ -91,7 +89,6 @@ def test_disk_free_min_zero_and_default_combo_accepted() -> None:
     cfg = parse_gateway_yaml(
         {
             "data_dir": "/tmp/device-ops-capacity-defaults-not-used",
-            "poll_interval_seconds": 60,
             "stale_after_seconds": 180,
             "max_snapshot_age_seconds": 300,
         }
@@ -181,29 +178,19 @@ async def test_finished_tickets_pruned_open_tickets_kept(tmp_path: Path) -> None
 
 
 @pytest.mark.asyncio
-async def test_history_downsample_keeps_recent_three_hours(tmp_path: Path) -> None:
+async def test_success_snapshot_does_not_append_local_history(tmp_path: Path) -> None:
+    """0.4.9：按需 status 只更新短缓存，不向本地 status_history 追加。"""
     data = tmp_path / "data"
     store = await Store.open(data)
     try:
         now = 2_000_000_000
-        # 4 小时前大量点，3 小时内少量点。
-        for i in range(20):
-            ts = now - 4 * 3600 + i
-            await store.record_success_snapshot("dev", ts, {"temp": i}, "ok")
-        recent = [now - 100, now - 50, now - 1]
-        for i, ts in enumerate(recent):
-            await store.record_success_snapshot("dev", ts, {"temp": 100 + i}, "ok")
-        deleted = await store.downsample_old_history(now, history_max_points=8)
-        assert deleted > 0
-        points = await store.load_history("dev", 0, now)
-        recent_ts = {p.collected_at for p in points if p.collected_at >= now - RECENT_HISTORY_SECONDS}
-        assert recent_ts == set(recent)
-        older = [p for p in points if p.collected_at < now - RECENT_HISTORY_SECONDS]
-        assert older
-        assert len(older) < 20
-        temps = {p.snapshot["temp"] for p in older}
-        assert 0 in temps  # 最早
-        assert 19 in temps  # 最晚较旧段
+        await store.record_success_snapshot("dev", now, {"temp": 1}, "ok")
+        cur = await store.raw_connection.execute("SELECT COUNT(*) FROM status_history")
+        row = await cur.fetchone()
+        assert int(row[0]) == 0
+        runtime = await store.get_runtime("dev")
+        assert runtime is not None
+        assert runtime["collected_at"] == now
     finally:
         await store.close()
 
@@ -355,7 +342,9 @@ def test_runtime_reclaims_after_recover_before_service_loops() -> None:
     runtime = Path("/workspace/device-ops-gateway/src/gateway/runtime.py").read_text(encoding="utf-8")
     approval = Path("/workspace/device-ops-gateway/src/gateway/approval.py").read_text(encoding="utf-8")
     assert runtime.index("await control.recover_running()") < runtime.index("await run_maintenance()")
-    assert runtime.index("await run_maintenance()") < runtime.index("await poller.start()")
+    # 0.4.9：无后台轮询；维护在到期扫描前完成。
+    assert "await poller.start()" not in runtime
+    assert "from gateway.poller import Poller" not in runtime
     assert "maybe_full_vacuum" not in approval
     assert "reclaim_if_needed" not in approval
     assert "CapacityGuardian" not in approval

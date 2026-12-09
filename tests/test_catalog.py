@@ -140,8 +140,10 @@ def test_log_max_greater_than_log_max_lines_fails_startup(tmp_path: Path) -> Non
         load_config(config_dir)
 
 
-def test_declaring_status_history_fails_startup(tmp_path: Path) -> None:
+def test_status_history_local_source_fails_startup(tmp_path: Path) -> None:
     def mutate(profile: dict) -> None:
+        # 去掉默认 SSH status-history，再声明非法 local。
+        profile["operations"] = [op for op in profile["operations"] if op["id"] != "status-history"]
         profile["operations"].append(
             {
                 "id": "status-history",
@@ -150,12 +152,12 @@ def test_declaring_status_history_fails_startup(tmp_path: Path) -> None:
                 "summary": "非法声明",
                 "mode": "cli",
                 "command": "unused",
-                "freshness": "cache_or_live",
+                "freshness": "live_only",
             }
         )
 
     config_dir = _write_profile(tmp_path, mutate)
-    with pytest.raises(ConfigError, match="status-history"):
+    with pytest.raises(ConfigError, match="source 必须是 ssh"):
         load_config(config_dir)
 
 
@@ -214,7 +216,7 @@ def test_non_status_read_keeps_freshness(tmp_path: Path) -> None:
     profile = loaded.profiles["controller-v1"]
     assert profile.operation("status").freshness == "cache_or_live"
     assert profile.operation("logs").freshness == "live_only"
-    assert profile.operation("status-history").freshness is None
+    assert profile.operation("status-history").freshness == "live_only"
     assert profile.operation("set-speed").freshness is None
 
 

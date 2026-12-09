@@ -2,20 +2,19 @@
 
 SQLite 使用 WAL，busy_timeout 5 秒。读写走 aiosqlite，不堵在事件循环里。
 时间列是 INTEGER，UTC epoch 秒。解析失败不覆盖成功快照。
+0.4.9：本地 status_history 不再当查询真源；成功按需 status 只更新 devices_runtime；
+启动时可清理遗留 status_history 行。
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
-import math
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
 import aiosqlite
 
-from gateway.parse import numeric_value
 
 SCHEMA = """
 PRAGMA journal_mode=WAL;
@@ -80,95 +79,6 @@ CREATE TABLE IF NOT EXISTS approval_nonces (
 """
 
 
-@dataclass(frozen=True)
-class HistoryPoint:
-    """一条状态历史。snapshot 为库内原值，尚未脱敏。"""
-
-    collected_at: int
-    snapshot: dict[str, Any]
-
-
-@dataclass(frozen=True)
-class DownsampleResult:
-    """status-history 的抽样结果。"""
-
-    points: tuple[HistoryPoint, ...]
-    total_points: int
-    returned_points: int
-    downsampled: bool
-    truncated: bool
-
-
-def downsample_history(points: Iterable[HistoryPoint], history_max_points: int) -> DownsampleResult:
-    """按第 10.3 节分段保留最早、最晚和各数值字段的最小、最大样本。"""
-
-    ordered = tuple(sorted(points, key=lambda p: p.collected_at))
-    total = len(ordered)
-    if total == 0:
-        return DownsampleResult((), 0, 0, False, False)
-    if history_max_points < 1:
-        history_max_points = 1
-
-    field_names: set[str] = set()
-    for point in ordered:
-        for key, value in point.snapshot.items():
-            if numeric_value(value) is not None:
-                field_names.add(key)
-    numeric_fields = tuple(sorted(field_names))
-    f_count = len(numeric_fields)
-    per_segment = 2 if f_count == 0 else 2 + 2 * f_count
-    n_segments = min(240, max(1, math.floor(history_max_points / per_segment)))
-
-    t_min = ordered[0].collected_at
-    t_max = ordered[-1].collected_at
-    buckets: list[list[HistoryPoint]] = [[] for _ in range(n_segments)]
-    if t_max == t_min or n_segments == 1:
-        buckets[0] = list(ordered)
-    else:
-        span = t_max - t_min
-        for point in ordered:
-            index = min(n_segments - 1, int((point.collected_at - t_min) * n_segments / span))
-            buckets[index].append(point)
-
-    kept: list[HistoryPoint] = []
-    seen: set[tuple[int, str]] = set()
-
-    def _add(point: HistoryPoint) -> None:
-        token = (point.collected_at, json.dumps(point.snapshot, sort_keys=True, ensure_ascii=False))
-        if token in seen:
-            return
-        seen.add(token)
-        kept.append(point)
-
-    for bucket in buckets:
-        if not bucket:
-            continue
-        _add(bucket[0])
-        _add(bucket[-1])
-        for field in numeric_fields:
-            numbered = [(numeric_value(p.snapshot.get(field)), p) for p in bucket]
-            numbered = [(n, p) for n, p in numbered if n is not None]
-            if not numbered:
-                continue
-            _add(min(numbered, key=lambda item: (item[0], item[1].collected_at))[1])
-            _add(max(numbered, key=lambda item: (item[0], -item[1].collected_at))[1])
-
-    kept.sort(key=lambda p: p.collected_at)
-    truncated = False
-    if len(kept) > history_max_points:
-        kept = kept[-history_max_points:]
-        truncated = True
-    downsampled = len(kept) < total
-    return DownsampleResult(
-        points=tuple(kept),
-        total_points=total,
-        returned_points=len(kept),
-        downsampled=downsampled,
-        truncated=truncated,
-    )
-
-
-
 CONTROL_COLUMNS = (
     "request_id, alias, operation_id, params_json, reason, actor, status, "
     "command_text, command_sent, error, result_excerpt, exit_code, "
@@ -178,10 +88,6 @@ CONTROL_COLUMNS = (
 
 OPEN_CONTROL_STATUSES = frozenset({"pending", "running", "uncertain"})
 FINISHED_CONTROL_STATUSES = frozenset({"succeeded", "failed", "rejected", "expired", "acknowledged"})
-RECENT_HISTORY_SECONDS = 3 * 3600
-"""容量回收时最近 3 小时历史仍留全量。按 collected_at、UTC，不另设配置项。"""
-
-
 def control_end_time(row: dict[str, Any]) -> int | None:
     """已结束单的保留截止时间。未结束单返回 None，不得用 requested_at 把未结束单算进保留期。"""
 
@@ -632,6 +538,8 @@ class Store:
         store = cls(conn, path)
         store.incremental_vacuum_enabled = incremental
         store._last_full_vacuum_utc_date: str | None = None
+        # 0.4.9：遗留本地 status_history 不再当真源；启动时清理。
+        await store.clear_legacy_status_history()
         return store
 
     async def close(self) -> None:
@@ -691,67 +599,19 @@ class Store:
                 """,
                 (alias, collected_at, snapshot_json, raw_excerpt),
             )
-            await self._conn.execute(
-                """
-                INSERT INTO status_history(alias, collected_at, snapshot_json)
-                VALUES (?, ?, ?)
-                """,
-                (alias, collected_at, snapshot_json),
-            )
+            # 0.4.9：不再向本地 status_history 追加；只更新当前短缓存快照。
             await self._conn.commit()
 
-    async def prune_history(self, alias: str, now: int, status_history_hours: int) -> int:
-        """删除超时历史行。若有删除则做 WAL 检查点与增量回收。返回删除行数。"""
+    async def clear_legacy_status_history(self) -> int:
+        """清理遗留本地 status_history 行（0.4.9 不再当查询真源）。返回删除行数。"""
 
         async with self._lock:
-            cutoff = now - status_history_hours * 3600
-            cur = await self._conn.execute(
-                "DELETE FROM status_history WHERE alias=? AND collected_at < ?",
-                (alias, cutoff),
-            )
+            cur = await self._conn.execute("DELETE FROM status_history")
             deleted = cur.rowcount if cur.rowcount is not None and cur.rowcount >= 0 else 0
             await self._conn.commit()
             if deleted:
                 await self._checkpoint_and_reclaim_unlocked()
             return deleted
-
-    async def load_history(self, alias: str, since: int, until: int) -> list[HistoryPoint]:
-        async with self._lock:
-            return await self._load_history_unlocked(alias, since, until)
-
-    async def _load_history_unlocked(self, alias: str, since: int, until: int) -> list[HistoryPoint]:
-        cur = await self._conn.execute(
-            """
-            SELECT collected_at, snapshot_json
-            FROM status_history
-            WHERE alias=? AND collected_at>=? AND collected_at<=?
-            ORDER BY collected_at ASC
-            """,
-            (alias, since, until),
-        )
-        rows = await cur.fetchall()
-        points: list[HistoryPoint] = []
-        for collected_at, snapshot_json in rows:
-            try:
-                snap = json.loads(snapshot_json)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(snap, dict):
-                points.append(HistoryPoint(int(collected_at), snap))
-        return points
-
-    async def query_status_history(
-        self,
-        alias: str,
-        *,
-        minutes: int,
-        now: int,
-        history_max_points: int,
-    ) -> DownsampleResult:
-        since = now - minutes * 60
-        async with self._lock:
-            points = await self._load_history_unlocked(alias, since, now)
-        return downsample_history(points, history_max_points)
 
     async def get_runtime(self, alias: str) -> dict[str, Any] | None:
         async with self._lock:
@@ -995,19 +855,6 @@ class Store:
             return await immediate_recover_running(self._conn, request_id, now=now)
 
 
-    async def prune_all_history(self, now: int, status_history_hours: int) -> int:
-        async with self._lock:
-            cutoff = now - status_history_hours * 3600
-            cur = await self._conn.execute(
-                "DELETE FROM status_history WHERE collected_at < ?",
-                (cutoff,),
-            )
-            deleted = cur.rowcount if cur.rowcount is not None and cur.rowcount >= 0 else 0
-            await self._conn.commit()
-            if deleted:
-                await self._checkpoint_and_reclaim_unlocked()
-            return deleted
-
     async def prune_finished_controls(self, now: int, control_retain_days: int) -> int:
         """删除超过保留期的已结束单。未结束单不会被本函数删除。"""
 
@@ -1085,83 +932,6 @@ class Store:
                 SELECT COUNT(*) FROM control_requests
                 WHERE status NOT IN ('pending', 'running', 'uncertain')
                 """
-            )
-            row = await cur.fetchone()
-            return int(row[0]) if row else 0
-
-    async def downsample_old_history(self, now: int, history_max_points: int) -> int:
-        """将 3 小时之前的 status_history 就地按极值算法抽样。最近 3 小时全量保留。"""
-
-        cutoff = now - RECENT_HISTORY_SECONDS
-        async with self._lock:
-            cur = await self._conn.execute("SELECT DISTINCT alias FROM status_history")
-            aliases = [row[0] for row in await cur.fetchall()]
-            deleted_total = 0
-            for alias in aliases:
-                old_points = await self._load_history_unlocked(alias, 0, cutoff - 1)
-                if not old_points:
-                    continue
-                kept = downsample_history(old_points, history_max_points).points
-                kept_keys = {(p.collected_at, json.dumps(p.snapshot, ensure_ascii=False, separators=(",", ":"))) for p in kept}
-                # 删除未被保留的旧点；最近窗口不动。
-                cur = await self._conn.execute(
-                    """
-                    SELECT id, collected_at, snapshot_json FROM status_history
-                    WHERE alias=? AND collected_at < ?
-                    """,
-                    (alias, cutoff),
-                )
-                rows = await cur.fetchall()
-                drop_ids = [row[0] for row in rows if (row[1], row[2]) not in kept_keys]
-                if not drop_ids:
-                    continue
-                placeholders = ",".join("?" * len(drop_ids))
-                cur = await self._conn.execute(
-                    f"DELETE FROM status_history WHERE id IN ({placeholders})",
-                    drop_ids,
-                )
-                deleted_total += cur.rowcount if cur.rowcount is not None and cur.rowcount >= 0 else len(drop_ids)
-            if deleted_total:
-                await self._conn.commit()
-                await self._checkpoint_and_reclaim_unlocked()
-            else:
-                await self._conn.commit()
-            return deleted_total
-
-    async def trim_oldest_history_beyond_recent(self, now: int, limit: int = 50) -> int:
-        """删除 3 小时之前最旧的若干历史点。最近 3 小时全量保留。"""
-
-        cutoff = now - RECENT_HISTORY_SECONDS
-        async with self._lock:
-            cur = await self._conn.execute(
-                """
-                SELECT id FROM status_history
-                WHERE collected_at < ?
-                ORDER BY collected_at ASC, id ASC
-                LIMIT ?
-                """,
-                (cutoff, limit),
-            )
-            ids = [row[0] for row in await cur.fetchall()]
-            if not ids:
-                return 0
-            placeholders = ",".join("?" * len(ids))
-            cur = await self._conn.execute(
-                f"DELETE FROM status_history WHERE id IN ({placeholders})",
-                ids,
-            )
-            deleted = cur.rowcount if cur.rowcount is not None and cur.rowcount >= 0 else 0
-            await self._conn.commit()
-            if deleted:
-                await self._checkpoint_and_reclaim_unlocked()
-            return deleted
-
-    async def count_history_beyond_recent(self, now: int) -> int:
-        cutoff = now - RECENT_HISTORY_SECONDS
-        async with self._lock:
-            cur = await self._conn.execute(
-                "SELECT COUNT(*) FROM status_history WHERE collected_at < ?",
-                (cutoff,),
             )
             row = await cur.fetchone()
             return int(row[0]) if row else 0

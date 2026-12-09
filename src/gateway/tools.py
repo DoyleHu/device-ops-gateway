@@ -22,6 +22,15 @@ from gateway.logs_history import (
     is_logs_history_time_param,
 )
 from gateway.parse import parse_status
+from gateway.status_history import (
+    StatusHistoryAtSuccess,
+    StatusHistoryWindowSuccess,
+    bind_status_history_times,
+    is_status_history_time_param,
+    parse_status_history_stdout,
+    select_status_history_template,
+    status_history_templates,
+)
 from gateway.redact import redact_text, redact_value
 from gateway.ssh_exec import ExecResult, SshManager, decode_output, truncate_output
 from gateway.store import Store
@@ -111,12 +120,16 @@ class ReadService:
         *,
         now_fn: NowFn | None = None,
         audit_append: Callable[..., None] | None = None,
+        on_status_failure: Callable[[str, str], None] | None = None,
+        on_status_success: Callable[[str], None] | None = None,
     ) -> None:
         self._loaded = loaded
         self._store = store
         self._ssh = ssh
         self._now = now_fn or (lambda: int(time.time()))
         self._audit_append = audit_append
+        self._on_status_failure = on_status_failure
+        self._on_status_success = on_status_success
         self._rates = RateLimiter()
         self._devices = {d.alias: d for d in loaded.devices}
 
@@ -125,6 +138,14 @@ class ReadService:
             return
         safe = {k: v for k, v in fields.items() if k in {"alias", "operation_id", "error", "result"}}
         self._audit_append("read", **safe)
+
+    def _note_status_failure(self, alias: str, reason: str) -> None:
+        if self._on_status_failure is not None:
+            self._on_status_failure(alias, reason)
+
+    def _note_status_success(self, alias: str) -> None:
+        if self._on_status_success is not None:
+            self._on_status_success(alias)
 
     def _device_or_error(self, alias: Any) -> tuple[Any, dict[str, Any] | None]:
         if type(alias) is not str or not alias:
@@ -214,8 +235,9 @@ class ReadService:
         if bind_err:
             return bind_err
 
-        if op.id == STATUS_HISTORY_ID or op.source == "local":
-            return await self._read_history(dev.alias, bound)
+        if op.source == "local":
+            # 0.4.9：不再提供本地 status-history 真源。
+            return error_result("unknown_operation")
         if op.id == STATUS_ID:
             return await self._read_status(dev.alias, op, bound, _freshness_value(op, freshness))
         return await self._read_live_generic(dev.alias, op, bound, _freshness_value(op, freshness))
@@ -227,34 +249,6 @@ class ReadService:
             return error_result("rate_limited")
         return None
 
-    async def _read_history(self, alias: str, bound: dict[str, Any]) -> dict[str, Any]:
-        limited = await self._rate(alias, "local")
-        if limited:
-            return limited
-        minutes = bound["minutes"]
-        result = await self._store.query_status_history(
-            alias,
-            minutes=minutes,
-            now=self._now(),
-            history_max_points=self._loaded.gateway.history_max_points,
-        )
-        points = []
-        for point in result.points:
-            points.append(
-                {
-                    "collected_at": point.collected_at,
-                    "snapshot": redact_value(point.snapshot),
-                }
-            )
-        self._audit(alias=alias, operation_id=STATUS_HISTORY_ID, result="ok")
-        return {
-            "operation_id": STATUS_HISTORY_ID,
-            "points": points,
-            "downsampled": result.downsampled,
-            "total_points": result.total_points,
-            "returned_points": result.returned_points,
-            "truncated": result.truncated,
-        }
 
     async def _read_status(self, alias: str, op: Operation, bound: dict[str, Any], freshness: str) -> dict[str, Any]:
         gw = self._loaded.gateway
@@ -301,36 +295,35 @@ class ReadService:
         if result.error == "rate_limited":
             return error_result("rate_limited")
         now = self._now()
-        hours = self._loaded.gateway.status_history_hours
         if result.error == "ssh_failed" or (result.error and not result.bytes_written):
             await self._store.record_reachable(alias, False, result.error or "ssh_failed")
-            await self._store.prune_history(alias, now, hours)
             self._audit(alias=alias, operation_id=STATUS_ID, error=result.error or "ssh_failed")
+            self._note_status_failure(alias, result.error or "ssh_failed")
             return error_result(result.error or "ssh_failed")
         if result.error:
             await self._store.record_reachable(alias, True, result.error)
-            await self._store.prune_history(alias, now, hours)
             self._audit(alias=alias, operation_id=STATUS_ID, error=result.error)
+            self._note_status_failure(alias, result.error)
             return error_result("timeout" if result.error == "timeout" else result.error)
         if result.bytes_written and result.exit_code not in (0, None):
             await self._store.record_reachable(alias, True, None)
-            await self._store.prune_history(alias, now, hours)
             self._audit(alias=alias, operation_id=STATUS_ID, error="exec_failed")
+            self._note_status_failure(alias, "exec_failed")
             # 不把设备 stderr/stdout 原文回给模型
             return error_result("exec_failed")
         parsed = parse_status(result.text, op.format or "kv")
         excerpt = result.text
         if not parsed.ok or parsed.snapshot is None:
             await self._store.record_parse_failure(alias, "parse_error")
-            await self._store.prune_history(alias, now, hours)
             self._audit(alias=alias, operation_id=STATUS_ID, error="parse_error")
+            self._note_status_failure(alias, "parse_error")
             return error_result("parse_error", raw_excerpt=redact_text(excerpt))
         if parsed.unrecognized_lines:
             extra = "\n".join(parsed.unrecognized_lines)
             if extra and extra not in excerpt:
                 excerpt = excerpt.rstrip("\n") + "\n" + extra
         await self._store.record_success_snapshot(alias, now, parsed.snapshot, excerpt)
-        await self._store.prune_history(alias, now, hours)
+        self._note_status_success(alias)
         self._audit(alias=alias, operation_id=STATUS_ID, result="live")
         return {
             "operation_id": STATUS_ID,
@@ -341,40 +334,54 @@ class ReadService:
         }
 
     async def _read_live_generic(self, alias: str, op: Operation, bound: dict[str, Any], freshness: str) -> dict[str, Any]:
-        # logs 等 live_only 读操作
+        # logs / logs-history / status-history 等 live_only 读操作
         if freshness != "live":
             return error_result("invalid_params")
         rendered: dict[str, str] = {}
-        for spec in op.params:
-            if not spec.enters_command():
-                continue
-            value = bound[spec.name]
-            if spec.type == "int":
-                rendered[spec.name] = render_int(value)
-            elif spec.type == "bool":
-                rendered[spec.name] = render_bool(value)
-            else:
-                rendered[spec.name] = str(value)
         template: str | tuple[str, ...]
-        if op.mode == "exec":
-            if not isinstance(op.command, tuple):
+        if op.id == STATUS_HISTORY_ID:
+            templates = status_history_templates(op.command)
+            chosen = select_status_history_template(templates, bound)
+            if chosen is None:
                 return error_result("invalid_params")
-            template = op.command
+            # at_ms 在目录里 enters=False，但仍需按所选模板渲染。
+            for name in ("since_utc", "until_utc", "lines", "at_ms"):
+                if name in bound:
+                    rendered[name] = render_int(bound[name])
+            template = chosen
+            mode = "cli"
         else:
-            if not isinstance(op.command, str):
-                return error_result("invalid_params")
-            template = op.command
+            for spec in op.params:
+                if not spec.enters_command():
+                    continue
+                value = bound[spec.name]
+                if spec.type == "int":
+                    rendered[spec.name] = render_int(value)
+                elif spec.type == "bool":
+                    rendered[spec.name] = render_bool(value)
+                else:
+                    rendered[spec.name] = str(value)
+            if op.mode == "exec":
+                if not isinstance(op.command, tuple):
+                    return error_result("invalid_params")
+                template = op.command
+            else:
+                if not isinstance(op.command, str):
+                    return error_result("invalid_params")
+                template = op.command
+            mode = op.mode or "cli"
         prepared = prepare_command(
             template,
             rendered,
-            mode=op.mode or "cli",
+            mode=mode,
             max_command_chars=self._loaded.gateway.max_command_chars,
         )
         if not prepared.ok or not prepared.command_text:
             code = "forbidden" if prepared.reason == REASON_FORBIDDEN else "invalid_params"
             self._audit(alias=alias, operation_id=op.id, error=code)
             return error_result(code)
-        result = await self._exec_ai(alias, prepared.command_text, op, keep_tail=(op.id == LOGS_HISTORY_ID))
+        keep_tail = op.id in {LOGS_HISTORY_ID, STATUS_HISTORY_ID}
+        result = await self._exec_ai(alias, prepared.command_text, op, keep_tail=keep_tail)
         if result.error == "busy":
             return error_result("busy")
         if result.error == "rate_limited":
@@ -389,8 +396,14 @@ class ReadService:
             self._audit(alias=alias, operation_id=op.id, error="exec_failed")
             # 不把设备 stderr（可能含命令或路径）原样暴露给模型
             return error_result("exec_failed")
+        # 空 stdout：读侧不得当成功空窗（含 status-history）。
+        if op.id == STATUS_HISTORY_ID and (result.text == "" or result.text.isspace()):
+            self._audit(alias=alias, operation_id=op.id, error="exec_failed")
+            return error_result("exec_failed")
         if op.id == LOGS_HISTORY_ID:
             return self._finish_logs_history(alias, op, bound, result)
+        if op.id == STATUS_HISTORY_ID:
+            return self._finish_status_history(alias, op, bound, result)
         log_text = result.text
         if result.stderr_text:
             if log_text and not log_text.endswith("\n"):
@@ -448,6 +461,48 @@ class ReadService:
             payload["lines_after_filter"] = formatted.lines_after_filter
         self._audit(alias=alias, operation_id=op.id, result="ok")
         return payload
+
+    def _finish_status_history(
+        self, alias: str, op: Operation, bound: dict[str, Any], result: ExecResult
+    ) -> dict[str, Any]:
+        mode = "at" if "at_ms" in bound else "window"
+        parsed = parse_status_history_stdout(
+            result.text,
+            mode=mode,
+            already_truncated=bool(result.truncated),
+            max_output_bytes=self._loaded.gateway.max_output_bytes,
+            lines_requested=int(bound["lines"]) if "lines" in bound else None,
+        )
+        if parsed == "not_found":
+            self._audit(alias=alias, operation_id=op.id, error="not_found")
+            return error_result("not_found")
+        if parsed == "parse_error" or isinstance(parsed, str):
+            self._audit(alias=alias, operation_id=op.id, error="parse_error")
+            return error_result("parse_error")
+        if isinstance(parsed, StatusHistoryAtSuccess):
+            # --at 命中：工具成功体即为 camelCase 原键对象，无批信封。
+            payload = redact_value(parsed.point)
+            if not isinstance(payload, dict):
+                self._audit(alias=alias, operation_id=op.id, error="parse_error")
+                return error_result("parse_error")
+            self._audit(alias=alias, operation_id=op.id, result="ok")
+            return payload
+        assert isinstance(parsed, StatusHistoryWindowSuccess)
+        body: dict[str, Any] = {
+            "operation_id": STATUS_HISTORY_ID,
+            "since_utc": parsed.since_utc,
+            "until_utc": parsed.until_utc,
+            "count": parsed.count,
+            "truncated": parsed.truncated,
+            "points": redact_value(parsed.points),
+        }
+        if parsed.truncated:
+            if parsed.next_until_utc is None:
+                self._audit(alias=alias, operation_id=op.id, error="parse_error")
+                return error_result("parse_error")
+            body["next_until_utc"] = parsed.next_until_utc
+        self._audit(alias=alias, operation_id=op.id, result="ok")
+        return body
 
     async def _exec_ai(self, alias: str, command: str, op: Operation, *, keep_tail: bool = False) -> ExecResult:
         timeout = op.timeout_seconds or self._loaded.gateway.default_command_timeout_seconds
@@ -517,31 +572,26 @@ class ReadService:
             on_start=on_start,
         )
         now = self._now()
-        hours = self._loaded.gateway.status_history_hours
         if result.error == "rate_limited":
             return error_result("rate_limited")
         if result.error == "busy":
             return error_result("busy")
         if result.error == "ssh_failed" or (result.error and not result.bytes_written):
             await self._store.record_reachable(alias, False, result.error or "ssh_failed")
-            await self._store.prune_history(alias, now, hours)
             return error_result(result.error or "ssh_failed")
         if result.error:
             await self._store.record_reachable(alias, True, result.error)
-            await self._store.prune_history(alias, now, hours)
             return error_result("timeout" if result.error == "timeout" else result.error)
         if result.bytes_written and result.exit_code not in (0, None):
             await self._store.record_reachable(alias, True, None)
-            await self._store.prune_history(alias, now, hours)
             return error_result("exec_failed")
         parsed = parse_status(result.text, op.format or "kv")
         excerpt = result.text
         if not parsed.ok or parsed.snapshot is None:
             await self._store.record_parse_failure(alias, "parse_error")
-            await self._store.prune_history(alias, now, hours)
             return error_result("parse_error", raw_excerpt=redact_text(excerpt))
         await self._store.record_success_snapshot(alias, now, parsed.snapshot, excerpt)
-        await self._store.prune_history(alias, now, hours)
+        self._note_status_success(alias)
         return {
             "operation_id": STATUS_ID,
             "collected_at": now,
@@ -587,8 +637,11 @@ def _bind_params(
         return {}, error_result("invalid_params")
     bound: dict[str, Any] = {}
     for spec in op.params:
-        if is_logs_history_time_param(op.id, spec.name) and spec.name not in raw:
-            # 互斥时间参数按组合规则可选，省略不得当成 0。
+        if (
+            is_logs_history_time_param(op.id, spec.name)
+            or is_status_history_time_param(op.id, spec.name)
+        ) and spec.name not in raw:
+            # 互斥时间/单点参数按组合规则可选，省略不得当成 0。
             continue
         if spec.name in raw:
             value = raw[spec.name]
@@ -624,6 +677,16 @@ def _bind_params(
         if now_ms is None:
             return {}, error_result("invalid_params")
         combined, reason = bind_logs_history_times(op.params, raw, bound, now_ms=now_ms)
+        if combined is None:
+            return {}, error_result("invalid_params")
+        return combined, None
+    if op.id == STATUS_HISTORY_ID:
+        if now_ms is None:
+            return {}, error_result("invalid_params")
+        # 单点调用不得带上 lines 的 default。
+        if "at_ms" in raw:
+            bound.pop("lines", None)
+        combined, reason = bind_status_history_times(op.params, raw, bound, now_ms=now_ms)
         if combined is None:
             return {}, error_result("invalid_params")
         return combined, None

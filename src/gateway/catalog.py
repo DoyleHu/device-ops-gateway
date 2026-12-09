@@ -27,7 +27,7 @@ LOGS_HISTORY_ID = "logs-history"
 # since_utc / until_utc 的 max 不得短到 30 天就溢出，建议至少 4102444800000。
 LOGS_HISTORY_MINUTES_MAX_MIN = 43200
 LOGS_HISTORY_UTC_MAX_MIN = 4102444800000
-RESERVED_IDS = frozenset({STATUS_ID, STATUS_HISTORY_ID})
+RESERVED_IDS = frozenset({STATUS_ID})  # 0.4.9：status-history 改为 profile 声明的 SSH 读，不再自动登记
 
 READ_PARAM_TYPES = frozenset({"enum", "int", "gateway_filter"})
 CONTROL_PARAM_TYPES = frozenset({"enum", "int", "bool"})
@@ -114,13 +114,13 @@ class Operation:
     """目录中的一条已登记操作。"""
 
     id: str
-    """操作标识。status 与 status-history 为保留名。"""
+    """操作标识。status 仍为保留名；status-history 须在 profile 声明，不再由网关自动登记。"""
 
     kind: str
     """read 或 control。"""
 
     source: str
-    """ssh 或 local。profile 中声明的操作必须是 ssh；status-history 由网关登记为 local。"""
+    """ssh 或 local。profile 中声明的操作必须是 ssh；status-history 也须声明为 ssh，不再由网关登记为 local。"""
 
     summary: str
     """给调用方看的摘要。不返回命令模板。"""
@@ -129,13 +129,13 @@ class Operation:
     """cli 或 exec。本地读操作没有 mode。"""
 
     command: str | tuple[str, ...] | None
-    """cli 为字符串模板，exec 为 argv 元素列表。本地读操作没有命令。"""
+    """cli 为字符串模板，或 status-history 的互斥模板元组；exec 为 argv 元素列表。"""
 
     format: str | None
     """status 的原文格式：json 或 kv。"""
 
     freshness: str | None
-    """cache_or_live 或 live_only。status-history 不接受 freshness。"""
+    """cache_or_live 或 live_only。status-history 必须为 live_only。"""
 
     timeout_seconds: int | None
     """该操作的命令超时。单位：秒。未声明时在需要处使用 default_command_timeout_seconds。"""
@@ -290,8 +290,6 @@ def _parse_operation(raw: Any, *, prefix: str) -> Operation:
         raise ConfigError(f"{prefix} 含有未知字段：{names}")
 
     op_id = _require_str(raw.get("id"), f"{prefix}.id")
-    if op_id == STATUS_HISTORY_ID:
-        raise ConfigError("profile 里不得声明 status-history，由网关自动登记")
     kind = _require_str(raw.get("kind"), f"{prefix}.kind")
     if kind not in KIND_VALUES:
         raise ConfigError(f"{prefix}.kind 必须是 read 或 control")
@@ -309,9 +307,21 @@ def _parse_operation(raw: Any, *, prefix: str) -> Operation:
     raw_command = raw["command"]
     command: str | tuple[str, ...]
     if mode == "cli":
-        if type(raw_command) is not str:
-            raise ConfigError(f"{prefix}.command 在 mode: cli 时必须是字符串")
-        command = raw_command
+        if type(raw_command) is str:
+            command = raw_command
+        elif (
+            op_id == STATUS_HISTORY_ID
+            and isinstance(raw_command, list)
+            and raw_command
+            and all(type(el) is str and el.strip() for el in raw_command)
+        ):
+            # 0.4.9 目录约定：status-history 可用字符串列表登记互斥的时间窗/单点模板。
+            command = tuple(raw_command)
+        else:
+            raise ConfigError(
+                f"{prefix}.command 在 mode: cli 时必须是字符串；"
+                "仅 status-history 可用非空字符串列表登记互斥模板"
+            )
     else:
         if not isinstance(raw_command, list) or not raw_command:
             raise ConfigError(f"{prefix}.command 在 mode: exec 时必须是非空的 argv 列表")
@@ -397,6 +407,83 @@ def _parse_operation(raw: Any, *, prefix: str) -> Operation:
                 adjusted.append(item)
         params = adjusted
 
+    if op_id == STATUS_HISTORY_ID:
+        if kind != "read":
+            raise ConfigError(f"{prefix} 的 status-history 必须 kind: read")
+        if freshness != "live_only":
+            raise ConfigError(f"{prefix} 的 status-history 必须 freshness: live_only")
+        by_name = {item.name: item for item in params}
+        for required in ("minutes", "since_utc", "until_utc", "lines"):
+            item = by_name.get(required)
+            if item is None or item.type != "int":
+                raise ConfigError(f"{prefix} 的 status-history 必须声明整数参数 {required}，并写明 min 和 max")
+            if required != "lines" and item.has_default:
+                raise ConfigError(f"{prefix} 的 {required} 不得声明 default；省略不能当成 0")
+            if item.max is None or item.min is None:
+                raise ConfigError(f"{prefix} 的 status-history 必须声明整数参数 {required}，并写明 min 和 max")
+        minutes_item = by_name["minutes"]
+        if minutes_item.max < LOGS_HISTORY_MINUTES_MAX_MIN:
+            raise ConfigError(
+                f"{prefix} 的 minutes.max 不得短于 {LOGS_HISTORY_MINUTES_MAX_MIN}（规格第 10.3 节）"
+            )
+        for required in ("since_utc", "until_utc"):
+            item = by_name[required]
+            if item.max < LOGS_HISTORY_UTC_MAX_MIN:
+                raise ConfigError(
+                    f"{prefix} 的 {required}.max 不得短于 {LOGS_HISTORY_UTC_MAX_MIN}（规格第 10.3 节）"
+                )
+        at_item = by_name.get("at_ms")
+        if at_item is not None:
+            if at_item.type != "int" or at_item.min is None or at_item.max is None:
+                raise ConfigError(f"{prefix} 的 at_ms 必须是带 min/max 的整数")
+            if at_item.has_default:
+                raise ConfigError(f"{prefix} 的 at_ms 不得声明 default；省略不能当成 0")
+            if at_item.max < LOGS_HISTORY_UTC_MAX_MIN:
+                raise ConfigError(
+                    f"{prefix} 的 at_ms.max 不得短于 {LOGS_HISTORY_UTC_MAX_MIN}（规格第 10.3 节）"
+                )
+        # minutes / at_ms 不进入命令；时间窗占位符与单点占位符按模板分别校验。
+        adjusted = []
+        for item in params:
+            if item.name in {"minutes", "at_ms"}:
+                adjusted.append(replace(item, enters=False))
+            else:
+                adjusted.append(item)
+        params = adjusted
+        templates = _command_templates(command)
+        for piece in templates:
+            placeholders = set(find_placeholders(piece))
+            if placeholders == {"since_utc", "until_utc", "lines"}:
+                continue
+            if placeholders == {"at_ms"}:
+                if at_item is None:
+                    raise ConfigError(f"{prefix} 声明了单点模板但缺少 at_ms 参数")
+                continue
+            raise ConfigError(
+                f"{prefix} 的 status-history 模板占位符必须是时间窗 "
+                "{since_utc,until_utc,lines} 或单点 {at_ms}"
+            )
+        # 跳过下方通用占位符一一对应检查：互斥模板各自对应不同进入参数子集。
+        for piece in templates:
+            charset_reason = check_template_charset(piece, mode=mode)
+            if charset_reason:
+                raise ConfigError(f"{prefix} 的命令模板字符不在允许集合内")
+            _reject_if_forbidden(static_template_text(piece), f"{prefix} 的命令模板")
+        _reject_if_forbidden(op_id, f"{prefix}.id")
+        _reject_if_forbidden(summary, f"{prefix}.summary")
+        return Operation(
+            id=op_id,
+            kind=kind,
+            source=source,
+            summary=summary,
+            mode=mode,
+            command=command,
+            format=None,
+            freshness=freshness if isinstance(freshness, str) else None,
+            timeout_seconds=timeout_seconds,
+            params=tuple(params),
+        )
+
     # 占位符必须和会进入命令的参数一一对应
     entering = [p.name for p in params if p.enters_command()]
     placeholders: list[str] = []
@@ -433,34 +520,6 @@ def _parse_operation(raw: Any, *, prefix: str) -> Operation:
     )
 
 
-def _status_history_operation(gateway: GatewayConfig) -> Operation:
-    """网关自动登记的本地读操作。profile 不得声明此 id。"""
-
-    max_minutes = gateway.status_history_hours * 60
-    default_minutes = 60 if max_minutes >= 60 else max_minutes
-    return Operation(
-        id=STATUS_HISTORY_ID,
-        kind="read",
-        source="local",
-        summary="本地状态历史",
-        mode=None,
-        command=None,
-        format=None,
-        freshness=None,
-        timeout_seconds=None,
-        params=(
-            ParamSpec(
-                name="minutes",
-                type="int",
-                min=1,
-                max=max_minutes,
-                default=default_minutes,
-                has_default=True,
-            ),
-        ),
-    )
-
-
 def parse_profile(raw: Any, *, filename: str, gateway: GatewayConfig) -> Profile:
     if not isinstance(raw, dict):
         raise ConfigError(f"{filename} 必须是一个对象")
@@ -489,7 +548,7 @@ def parse_profile(raw: Any, *, filename: str, gateway: GatewayConfig) -> Profile
         raise ConfigError(f"{filename} 必须有且只有一个 id: status、kind: read、source: ssh 的操作")
 
     _check_log_limits(operations, gateway, filename)
-    operations.append(_status_history_operation(gateway))
+    # 0.4.9：不再自动登记本地 status-history；未在 profile 声明则 list_operations 无此项。
     return Profile(name=name, operations=tuple(operations))
 
 

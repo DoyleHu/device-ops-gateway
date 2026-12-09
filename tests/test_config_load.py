@@ -29,12 +29,14 @@ def test_valid_config_dir_loads(valid_config_dir: Path) -> None:
     assert "status-history" in ids
     history = profile.operation("status-history")
     assert history is not None
-    assert history.source == "local"
+    assert history.source == "ssh"
     assert history.kind == "read"
-    minutes = history.params[0]
-    assert minutes.name == "minutes"
-    assert minutes.max == loaded.gateway.status_history_hours * 60
-    assert minutes.default == 60
+    assert history.freshness == "live_only"
+    by_name = {p.name: p for p in history.params}
+    assert by_name["minutes"].max == 43200
+    assert by_name["minutes"].has_default is False
+    assert by_name["lines"].default == 200
+    assert by_name["at_ms"].enters is False
 
 
 def test_cli_valid_config_exits_zero(valid_config_dir: Path) -> None:
@@ -115,19 +117,16 @@ def test_gateway_yaml_unknown_field_rejected(tmp_path: Path) -> None:
         load_config(config_dir)
 
 
-def test_stale_after_inequality_rejected(tmp_path: Path) -> None:
+def test_poll_interval_forbidden(tmp_path: Path) -> None:
     raw = default_gateway_dict(tmp_path / "data")
     raw["poll_interval_seconds"] = 30
-    raw["stale_after_seconds"] = 89  # 小于 3 * 30
-    raw["max_snapshot_age_seconds"] = 300
     config_dir = write_config_tree(tmp_path, gateway=raw)
-    with pytest.raises(ConfigError, match="stale_after_seconds"):
+    with pytest.raises(ConfigError, match="poll_interval_seconds"):
         load_config(config_dir)
 
 
 def test_max_snapshot_age_must_exceed_stale_after(tmp_path: Path) -> None:
     raw = default_gateway_dict(tmp_path / "data")
-    raw["poll_interval_seconds"] = 30
     raw["stale_after_seconds"] = 90
     raw["max_snapshot_age_seconds"] = 90
     config_dir = write_config_tree(tmp_path, gateway=raw)

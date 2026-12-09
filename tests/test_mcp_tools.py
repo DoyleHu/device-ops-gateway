@@ -208,27 +208,76 @@ async def test_unknown_device_and_operation_and_invalid_params_do_not_ssh(tmp_pa
 
 
 @pytest.mark.asyncio
-async def test_status_history_respects_history_max_points(tmp_path: Path) -> None:
-    server = await start_fake_ssh(tmp_path)
+async def test_status_history_window_via_ssh(tmp_path: Path) -> None:
+    """0.4.9：status-history 经 SSH 查设备；批级 camelCase→snake_case，points 保持 camelCase。"""
+    cmd = "m8cli status-history --since 1000 --until 2000 --lines 200"
+    payload = (
+        b'{"sinceUtc":"1000","untilUtc":"2000","count":1,"truncated":false,'
+        b'"points":[{"schemaVersion":1,"wallTimeMs":1500,"operationalModeName":"STOPPED"}]}\n'
+    )
+    server = await start_fake_ssh(tmp_path, responses={cmd: payload})
     try:
-        _loaded, store, ssh, service, now = await _boot(
-            tmp_path, server, gateway_overrides={"history_max_points": 4}
-        )
+        _loaded, store, ssh, service, _now = await _boot(tmp_path, server)
         try:
-            for i in range(20):
-                await store.record_success_snapshot(
-                    "line-a-controller",
-                    now["t"] - 20 + i,
-                    {"temp": i},
-                    f"temp={i}\n",
-                )
-            body = await service.read_device("line-a-controller", "status-history", {"minutes": 60})
+            body = await service.read_device(
+                "line-a-controller",
+                "status-history",
+                {"since_utc": 1000, "until_utc": 2000},
+            )
             assert "error" not in body
-            assert body["returned_points"] <= 4
-            assert len(body["points"]) == body["returned_points"]
-            assert body["total_points"] == 20
-            assert server.recorder.exec_commands == []
-            assert all("collected_at" in p and "snapshot" in p for p in body["points"])
+            assert body["since_utc"] == 1000
+            assert body["until_utc"] == 2000
+            assert body["count"] == 1
+            assert body["truncated"] is False
+            assert "next_until_utc" not in body
+            assert body["points"][0]["wallTimeMs"] == 1500
+            assert body["points"][0]["operationalModeName"] == "STOPPED"
+            assert cmd in server.recorder.exec_commands
+            # 不得回退本地库：本地历史仍为空。
+            cur = await store.raw_connection.execute("SELECT COUNT(*) FROM status_history")
+            row = await cur.fetchone()
+            assert int(row[0]) == 0
+        finally:
+            await ssh.close_all()
+            await store.close()
+    finally:
+        await server.close()
+
+
+@pytest.mark.asyncio
+async def test_status_history_at_not_found(tmp_path: Path) -> None:
+    cmd = "m8cli status-history --at 123"
+    server = await start_fake_ssh(
+        tmp_path, responses={cmd: b'{"error":"status_not_found"}\n'}
+    )
+    try:
+        _loaded, store, ssh, service, _now = await _boot(tmp_path, server)
+        try:
+            body = await service.read_device(
+                "line-a-controller", "status-history", {"at_ms": 123}
+            )
+            assert body["error"] == "not_found"
+            assert cmd in server.recorder.exec_commands
+        finally:
+            await ssh.close_all()
+            await store.close()
+    finally:
+        await server.close()
+
+
+@pytest.mark.asyncio
+async def test_status_history_empty_stdout_is_exec_failed(tmp_path: Path) -> None:
+    cmd = "m8cli status-history --since 1000 --until 2000 --lines 200"
+    server = await start_fake_ssh(tmp_path, responses={cmd: b""})
+    try:
+        _loaded, store, ssh, service, _now = await _boot(tmp_path, server)
+        try:
+            body = await service.read_device(
+                "line-a-controller",
+                "status-history",
+                {"since_utc": 1000, "until_utc": 2000},
+            )
+            assert body["error"] == "exec_failed"
         finally:
             await ssh.close_all()
             await store.close()

@@ -1,4 +1,4 @@
-"""运行循环：拿锁、打开数据库与审计、启动轮询与审批 HTTP。
+"""运行循环：拿锁、打开数据库与审计、启动审批 HTTP 与到期/容量维护（无后台状态轮询）。
 
 默认（非服务）模式：终端保持运行；管道或空设备在 stdio 上提供 MCP，等到 EOF 再收尾。
 服务模式（--service）：不靠标准输入保活，不在自己的 stdin/stdout 上提供 MCP；
@@ -24,7 +24,6 @@ from gateway.errors import AuditError, ConfigError, InstanceLockHeld
 from gateway.forward_server import ForwardSocketServer
 from gateway.instance_lock import InstanceLock
 from gateway.mcp_stdio import build_mcp_server, dispatch_tool
-from gateway.poller import Poller
 from gateway.runtime_log import RuntimeLog
 from gateway.ssh_exec import SshManager
 from gateway.store import Store
@@ -100,7 +99,6 @@ async def async_serve(
     store: Store | None = None
     audit: AuditLog | None = None
     ssh: SshManager | None = None
-    poller: Poller | None = None
     expiry_task: asyncio.Task[None] | None = None
     expiry_stop: asyncio.Event | None = None
     control: ControlService | None = None
@@ -113,10 +111,6 @@ async def async_serve(
         audit.open_and_recover()
         ssh = SshManager(loaded.devices, loaded.gateway)
 
-        limiter = PollErrorLimiter(
-            loaded.gateway.repeated_error_log_interval_seconds,
-            now_fn=lambda: int(time.time()),
-        )
         guardian = CapacityGuardian(
             data_dir,
             loaded.gateway,
@@ -125,13 +119,6 @@ async def async_serve(
             runtime_log,
         )
         maintenance_lock = asyncio.Lock()
-
-        def on_failed_poll(alias: str, reason: str) -> None:
-            # 失败轮询按 (alias, reason) 限流后写审计与运行日志；不写地址、密钥、命令正文。
-            write_poll_decisions(limiter.note_failure(alias, reason), audit, runtime_log)
-
-        def on_successful_poll(alias: str) -> None:
-            write_poll_decisions(limiter.note_success(alias), audit, runtime_log)
 
         async def run_maintenance() -> None:
             async with maintenance_lock:
@@ -158,20 +145,25 @@ async def async_serve(
         )
         token = load_or_create_token(data_dir)
         runtime_log.write(f"approval token fingerprint={token_fingerprint(token)}")
-        poller = Poller(
-            loaded,
-            store,
-            ssh,
-            on_failed_poll=on_failed_poll,
-            on_successful_poll=on_successful_poll,
-            on_maintenance=run_maintenance,
+        # 0.4.9：不做后台状态轮询；容量与保留由到期扫描触发。
+        limiter = PollErrorLimiter(
+            loaded.gateway.repeated_error_log_interval_seconds,
+            now_fn=lambda: int(time.time()),
         )
-        await poller.start()
+
+        def on_status_failure(alias: str, reason: str) -> None:
+            write_poll_decisions(limiter.note_failure(alias, reason), audit, runtime_log)
+
+        def on_status_success(alias: str) -> None:
+            write_poll_decisions(limiter.note_success(alias), audit, runtime_log)
+
         reads = ReadService(
             loaded,
             store,
             ssh,
             audit_append=audit.append,
+            on_status_failure=on_status_failure,
+            on_status_success=on_status_success,
         )
         http_server = ApprovalHttpServer(
             loaded,
@@ -215,7 +207,6 @@ async def async_serve(
 
         if forwarder is not None:
             await forwarder.stop()
-        poller.stop_accepting()
         control.begin_shutdown()
         await control.wait_inflight_shutdown()
         expiry_stop.set()
@@ -225,7 +216,6 @@ async def async_serve(
         except asyncio.CancelledError:
             pass
         await http_server.stop()
-        await poller.stop()
         await ssh.close_all()
         audit.close()
         await store.close()
@@ -252,8 +242,6 @@ async def async_serve(
                 await expiry_task
             except asyncio.CancelledError:
                 pass
-        if poller is not None:
-            await poller.stop()
         if ssh is not None:
             await ssh.close_all()
         if store is not None:

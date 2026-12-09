@@ -1,12 +1,10 @@
 # 示例配置，仅说明字段写法。进程不得把仓库内的 config/ 当作真实 --config-dir。
 # 真实 data_dir 必须是工作区外的绝对路径。
+# 0.4.9：禁止出现 poll_interval_seconds / history_max_points / status_history_hours。
 data_dir: "D:/device-ops-data"
 approval_ttl_seconds: 180
-poll_interval_seconds: 60
 stale_after_seconds: 180
 max_snapshot_age_seconds: 300
-status_history_hours: 24
-history_max_points: 1000
 ssh_connect_timeout_seconds: 10
 ssh_keepalive_seconds: 30
 ssh_idle_close_seconds: 120

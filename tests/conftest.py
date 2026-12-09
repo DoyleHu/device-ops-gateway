@@ -105,6 +105,26 @@ def default_profile_dict() -> dict:
                 ],
             },
             {
+                "id": "status-history",
+                "kind": "read",
+                "source": "ssh",
+                "summary": "按时间或单点查询设备已落库状态（测试示例，不是生产命令）",
+                "mode": "cli",
+                "command": [
+                    "m8cli status-history --since {since_utc} --until {until_utc} --lines {lines}",
+                    "m8cli status-history --at {at_ms}",
+                ],
+                "freshness": "live_only",
+                "timeout_seconds": 15,
+                "params": [
+                    {"name": "minutes", "type": "int", "min": 1, "max": 43200},
+                    {"name": "since_utc", "type": "int", "min": 0, "max": 4102444800000},
+                    {"name": "until_utc", "type": "int", "min": 0, "max": 4102444800000},
+                    {"name": "lines", "type": "int", "min": 1, "max": 500, "default": 200},
+                    {"name": "at_ms", "type": "int", "min": 0, "max": 4102444800000},
+                ],
+            },
+            {
                 "id": "set-speed",
                 "kind": "control",
                 "source": "ssh",

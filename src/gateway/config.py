@@ -20,17 +20,24 @@ from gateway.paths import (
 )
 
 # gateway.yaml 里出现这些键一律启动失败（已废弃或禁止写入配置文件）。
-FORBIDDEN_GATEWAY_KEYS = frozenset({"config_dir", "max_inflight_per_device", "approval_token"})
+# 0.4.9：禁止后台轮询与本地历史抽样预算；废止 status_history_hours 本地保留语义。
+FORBIDDEN_GATEWAY_KEYS = frozenset(
+    {
+        "config_dir",
+        "max_inflight_per_device",
+        "approval_token",
+        "poll_interval_seconds",
+        "history_max_points",
+        "status_history_hours",
+    }
+)
 
 GATEWAY_ALLOWED_KEYS = frozenset(
     {
         "data_dir",
         "approval_ttl_seconds",
-        "poll_interval_seconds",
         "stale_after_seconds",
         "max_snapshot_age_seconds",
-        "status_history_hours",
-        "history_max_points",
         "ssh_connect_timeout_seconds",
         "ssh_keepalive_seconds",
         "ssh_idle_close_seconds",
@@ -73,11 +80,8 @@ DEVICE_ALLOWED_KEYS = frozenset(
 # 仅 data_dir 没有默认值。其余与规格第 8.1 节示例一致。
 GATEWAY_DEFAULTS: dict[str, Any] = {
     "approval_ttl_seconds": 180,
-    "poll_interval_seconds": 60,
     "stale_after_seconds": 180,
     "max_snapshot_age_seconds": 300,
-    "status_history_hours": 24,
-    "history_max_points": 1000,
     "ssh_connect_timeout_seconds": 10,
     "ssh_keepalive_seconds": 30,
     "ssh_idle_close_seconds": 120,
@@ -183,20 +187,21 @@ class GatewayConfig:
     approval_ttl_seconds: int
     """待审单无人审核时的过期时长。缺省 180。单位：秒。"""
 
-    poll_interval_seconds: int
-    """状态轮询间隔。缺省 60。单位：秒。"""
-
     stale_after_seconds: int
-    """缓存状态开始标记为 stale 的年龄。缺省 180。必须 >= 3 * poll_interval_seconds。单位：秒。"""
+    """当前状态短缓存开始标记为 stale 的年龄（D10）。缺省 180。仅针对按需 status 成功后的快照。单位：秒。
+    @brief 短缓存开始标记 stale 的年龄
+    @unit 秒
+    @default 180
+    @constraint 正整数；须满足 max_snapshot_age_seconds > stale_after_seconds
+    """
 
     max_snapshot_age_seconds: int
-    """超过该年龄的快照不再作为现场返回（stale_data）。必须大于 stale_after_seconds。单位：秒。"""
-
-    status_history_hours: int
-    """本地状态历史保留时长。单位：小时。"""
-
-    history_max_points: int
-    """status-history 返回点的总数上限。单位：个。"""
+    """超过该年龄的短缓存快照不再作为现场返回（stale_data）。缺省 300。必须大于 stale_after_seconds。单位：秒。
+    @brief 短缓存最大可用年龄
+    @unit 秒
+    @default 300
+    @constraint 必须大于 stale_after_seconds
+    """
 
     ssh_connect_timeout_seconds: int
     """SSH 连接超时。单位：秒。"""
@@ -253,7 +258,7 @@ class GatewayConfig:
     """数据目录所在文件系统剩余空间低于此值时也按超限处理。缺省 268435456（256 MiB）。必须是非负整数。0 表示不因磁盘剩余空间触发回收。单位：字节。"""
 
     repeated_error_log_interval_seconds: int
-    """相同设备、相同原因的重复轮询失败，首次必须记录；之后至少间隔该秒数才再写一次审计和运行日志。再写时带 suppressed_count。缺省 300。单位：秒。"""
+    """相同设备、相同原因的重复按需状态读/审批补读失败，首次必须记录；之后至少间隔该秒数才再写一次审计和运行日志。再写时带 suppressed_count。缺省 300。单位：秒。"""
 
     nonce_ttl_seconds: int
     """审批 nonce 的有效期。单位：秒。"""
@@ -288,7 +293,7 @@ class DeviceConfig:
     """使用的设备 profile 名称。"""
 
     enabled: bool
-    """为 false 时不参与轮询，工具调用直接拒绝。"""
+    """为 false 时不参与按需读/控制，工具调用直接拒绝。"""
 
     control_username: str | None = None
     """批准后执行控制命令所用的专用账号。与只读账号分开。profile 含控制操作时必填。不得出现在工具返回里。"""
@@ -340,8 +345,7 @@ def parse_gateway_yaml(raw: Any) -> GatewayConfig:
 
     _parse_approval_listen(values["approval_listen"])
 
-    if values["stale_after_seconds"] < 3 * values["poll_interval_seconds"]:
-        raise ConfigError("stale_after_seconds 必须大于或等于 3 * poll_interval_seconds")
+    # 0.4.9：删除 stale_after >= 3 * poll_interval；仅保留 max_snapshot_age > stale_after。
     if values["max_snapshot_age_seconds"] <= values["stale_after_seconds"]:
         raise ConfigError("max_snapshot_age_seconds 必须大于 stale_after_seconds")
     if values["log_default_lines"] > values["log_max_lines"]:
