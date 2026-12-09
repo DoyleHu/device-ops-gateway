@@ -46,3 +46,7 @@ python -m venv .venv
 ```
 
 持续集成见 `.github/workflows/test.yml`。
+
+## 调用方日志存档（非网关工具）
+
+支持侧取 `logs-history` / `status-history` 后落盘、与模型摘录分离的脚本见 `scripts/`（说明含 L1/L2 约定）。不新增 MCP 工具，不改网关返回格式。
