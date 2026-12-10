@@ -70,6 +70,9 @@ operations:
       - name: contains
         type: gateway_filter
         max_length: 64
+      - name: return_logs_after_timezone_error
+        type: bool
+        default: false
 
 
   # 以下 status-history 只是格式示例，不是生产命令，不得写入生产 profile，不得用于真机。

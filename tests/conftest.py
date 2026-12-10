@@ -102,6 +102,7 @@ def default_profile_dict() -> dict:
                     {"name": "until_utc", "type": "int", "min": 0, "max": 4102444800000},
                     {"name": "lines", "type": "int", "min": 1, "max": 500, "default": 200},
                     {"name": "contains", "type": "gateway_filter", "max_length": 64},
+                    {"name": "return_logs_after_timezone_error", "type": "bool", "default": False},
                 ],
             },
             {

@@ -18,6 +18,7 @@ from typing import Any, Awaitable, Callable
 import asyncssh
 
 from gateway.config import DeviceConfig, GatewayConfig
+from gateway.iana_tz import BoardTimezoneStderrFilter
 
 HandshakeHook = Callable[[str], None]
 
@@ -348,21 +349,25 @@ class SshManager:
         *,
         keep_tail: bool = False,
     ) -> tuple[bytes, bytes, bool, int | None, str | None]:
-        """在同一 ``max_output_bytes`` 预算内并行有界读取 stdout 与 stderr。
+        """并行有界读取 stdout 与 stderr。
 
-        ``keep_tail`` 为真时保留靠近末尾的 stdout（较新的行），继续读到结束或超时，
-        内存仍不超过上限。
+        默认 stdout 与 stderr 共用 ``max_output_bytes``。
+        ``keep_tail`` 为真时（logs-history / status-history）：stdout 单独受
+        ``max_output_bytes`` 约束并保留靠近末尾的行；stderr 读到结束，只保留整行
+        合法的 ``board_timezone=<IANA 时区名>``，其余 stderr 丢弃，不占用 stdout
+        的 ``max_output_bytes``（规格第 10.3、12 节）。
         """
 
         limit = self._gateway.max_output_bytes
         out_buf = bytearray()
         err_buf = bytearray()
+        tz_stderr = BoardTimezoneStderrFilter() if keep_tail else None
         deadline = time.monotonic() + max(timeout_seconds, 0)
         truncated = False
         error: str | None = None
         budget = asyncio.Lock()
 
-        async def read_stream(stream: object, buf: bytearray, *, roll_tail: bool) -> None:
+        async def read_stdout(stream: object) -> None:
             nonlocal truncated, error
             try:
                 while True:
@@ -370,15 +375,15 @@ class SshManager:
                     if remaining <= 0:
                         error = "timeout"
                         return
-                    if not roll_tail:
+                    if keep_tail:
+                        read_size = 8192
+                    else:
                         async with budget:
                             room = limit - (len(out_buf) + len(err_buf))
                             if room <= 0:
                                 truncated = True
                                 return
                         read_size = room
-                    else:
-                        read_size = 8192
                     try:
                         chunk = await asyncio.wait_for(stream.read(read_size), timeout=remaining)
                     except (BrokenPipeError, ConnectionError, asyncssh.Error):
@@ -389,7 +394,7 @@ class SshManager:
                     if not chunk:
                         return
                     async with budget:
-                        if roll_tail and buf is out_buf:
+                        if keep_tail:
                             out_buf.extend(chunk)
                             if len(out_buf) > limit:
                                 truncated = True
@@ -400,16 +405,59 @@ class SshManager:
                             truncated = True
                             return
                         if len(chunk) > room:
-                            buf.extend(chunk[:room])
+                            out_buf.extend(chunk[:room])
                             truncated = True
                             return
-                        buf.extend(chunk)
+                        out_buf.extend(chunk)
+            except asyncio.CancelledError:
+                raise
+
+        async def read_stderr(stream: object) -> None:
+            nonlocal truncated, error
+            try:
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        error = "timeout"
+                        return
+                    if keep_tail:
+                        read_size = 8192
+                    else:
+                        async with budget:
+                            room = limit - (len(out_buf) + len(err_buf))
+                            if room <= 0:
+                                truncated = True
+                                return
+                        read_size = room
+                    try:
+                        chunk = await asyncio.wait_for(stream.read(read_size), timeout=remaining)
+                    except (BrokenPipeError, ConnectionError, asyncssh.Error):
+                        return
+                    except asyncio.TimeoutError:
+                        error = "timeout"
+                        return
+                    if not chunk:
+                        return
+                    if keep_tail:
+                        assert tz_stderr is not None
+                        tz_stderr.feed(chunk)
+                        continue
+                    async with budget:
+                        room = limit - (len(out_buf) + len(err_buf))
+                        if room <= 0:
+                            truncated = True
+                            return
+                        if len(chunk) > room:
+                            err_buf.extend(chunk[:room])
+                            truncated = True
+                            return
+                        err_buf.extend(chunk)
             except asyncio.CancelledError:
                 raise
 
         readers = [
-            asyncio.create_task(read_stream(process.stdout, out_buf, roll_tail=keep_tail)),
-            asyncio.create_task(read_stream(process.stderr, err_buf, roll_tail=False)),
+            asyncio.create_task(read_stdout(process.stdout)),
+            asyncio.create_task(read_stderr(process.stderr)),
         ]
         try:
             await asyncio.wait(readers)
@@ -428,9 +476,8 @@ class SshManager:
             stdout_data, was_cut = truncate_output_keep_tail(
                 bytes(out_buf), limit, already_truncated=truncated
             )
-            stderr_data = bytes(err_buf)
-            if len(stderr_data) > limit:
-                stderr_data, _err_cut = truncate_output(stderr_data, limit)
+            assert tz_stderr is not None
+            stderr_data = tz_stderr.finish()
             truncated = truncated or was_cut
         else:
             combined = bytes(out_buf) + bytes(err_buf)

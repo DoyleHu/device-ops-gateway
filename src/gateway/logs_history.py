@@ -118,6 +118,8 @@ def bind_logs_history_times(
         result.pop("minutes", None)
         result["since_utc"] = since_utc
         result["until_utc"] = until_utc
+        # 供时区核对内存命中：两次都用相同 minutes 时命中，不按确认时刻重算。
+        result["_time_via_minutes"] = minutes
         return result, None
     if since_present and until_present and not minutes_present:
         since_utc = already["since_utc"]
@@ -129,6 +131,7 @@ def bind_logs_history_times(
             return None, REASON_INVALID_PARAMS
         result = dict(already)
         result.pop("minutes", None)
+        result["_time_via_minutes"] = None
         return result, None
     return None, REASON_INVALID_PARAMS
 

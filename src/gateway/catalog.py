@@ -29,7 +29,8 @@ LOGS_HISTORY_MINUTES_MAX_MIN = 43200
 LOGS_HISTORY_UTC_MAX_MIN = 4102444800000
 RESERVED_IDS = frozenset({STATUS_ID})  # 0.4.9：status-history 改为 profile 声明的 SSH 读，不再自动登记
 
-READ_PARAM_TYPES = frozenset({"enum", "int", "gateway_filter"})
+READ_PARAM_TYPES = frozenset({"enum", "int", "bool", "gateway_filter"})
+RETURN_LOGS_AFTER_TIMEZONE_ERROR = "return_logs_after_timezone_error"
 CONTROL_PARAM_TYPES = frozenset({"enum", "int", "bool"})
 COMMAND_PARAM_TYPES = frozenset({"enum", "int", "bool"})
 FRESHNESS_VALUES = frozenset({"cache_or_live", "live_only"})
@@ -82,7 +83,7 @@ class ParamSpec:
     """参数名。会进入命令的参数必须在模板中有对应占位符。"""
 
     type: str
-    """参数类型：读操作为 enum / int / gateway_filter；控制操作为 enum / int / bool。"""
+    """参数类型：读操作为 enum / int / bool / gateway_filter；控制操作为 enum / int / bool。"""
 
     values: tuple[str, ...] | None = None
     """enum 的合法取值。必须匹配 ^[A-Za-z0-9._:-]{1,64}$ 并过禁止清单。"""
@@ -103,7 +104,7 @@ class ParamSpec:
     """gateway_filter 的最大长度。单位：字符。该参数不进入命令。"""
 
     enters: bool = True
-    """是否进入命令模板。gateway_filter 为假；logs-history 的 minutes 为假。"""
+    """是否进入命令模板。gateway_filter 为假；logs-history 的 minutes 与 return_logs_after_timezone_error 为假；读操作 bool 仅在模板有占位符时为真。"""
 
     def enters_command(self) -> bool:
         return self.enters
@@ -190,7 +191,7 @@ def _parse_param(raw: Any, *, kind: str, prefix: str) -> ParamSpec:
     if typ not in allowed_types:
         if kind == "control" and typ not in CONTROL_PARAM_TYPES:
             raise ConfigError(f"{prefix} 控制参数只允许 enum、int、bool")
-        raise ConfigError(f"{prefix} 读参数只允许 enum、int、gateway_filter")
+        raise ConfigError(f"{prefix} 读参数只允许 enum、int、bool、gateway_filter")
     if typ == "gateway_filter" and kind == "control":
         raise ConfigError(f"{prefix} 控制操作上不得出现 gateway_filter")
 
@@ -403,9 +404,21 @@ def _parse_operation(raw: Any, *, prefix: str) -> Operation:
         for item in params:
             if item.name == "minutes":
                 adjusted.append(replace(item, enters=False))
+            elif item.name == RETURN_LOGS_AFTER_TIMEZONE_ERROR:
+                if item.type != "bool":
+                    raise ConfigError(
+                        f"{prefix} 的 {RETURN_LOGS_AFTER_TIMEZONE_ERROR} 必须是 bool"
+                    )
+                adjusted.append(replace(item, enters=False))
             else:
                 adjusted.append(item)
         params = adjusted
+        # return_logs_after_timezone_error 不得出现在模板占位符里
+        for piece in _command_templates(command):
+            if RETURN_LOGS_AFTER_TIMEZONE_ERROR in find_placeholders(piece):
+                raise ConfigError(
+                    f"{prefix} 的 {RETURN_LOGS_AFTER_TIMEZONE_ERROR} 不得出现在命令模板占位符里"
+                )
 
     if op_id == STATUS_HISTORY_ID:
         if kind != "read":
@@ -484,13 +497,28 @@ def _parse_operation(raw: Any, *, prefix: str) -> Operation:
             params=tuple(params),
         )
 
-    # 占位符必须和会进入命令的参数一一对应
-    entering = [p.name for p in params if p.enters_command()]
+    # 读操作的 bool：只有模板写了占位符才进入命令；漏写占位符则静默不进入（规格已接受残差）。
+    # return_logs_after_timezone_error 已在上方强制 enters=False。
     placeholders: list[str] = []
     for piece in _command_templates(command):
         placeholders.extend(find_placeholders(piece))
     if len(placeholders) != len(set(placeholders)):
         raise ConfigError(f"{prefix} 占位符不得重复")
+    placeholder_set = set(placeholders)
+    if kind == "read":
+        adjusted_params: list[ParamSpec] = []
+        for item in params:
+            if (
+                item.type == "bool"
+                and item.name != RETURN_LOGS_AFTER_TIMEZONE_ERROR
+                and item.enters_command()
+                and item.name not in placeholder_set
+            ):
+                adjusted_params.append(replace(item, enters=False))
+            else:
+                adjusted_params.append(item)
+        params = adjusted_params
+    entering = [p.name for p in params if p.enters_command()]
     if set(placeholders) != set(entering):
         raise ConfigError(f"{prefix} 占位符必须和会进入命令的参数一一对应")
 

@@ -9,12 +9,22 @@
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 import time
 from collections import defaultdict, deque
 from collections.abc import Callable
 from typing import Any
 
-from gateway.catalog import LOGS_HISTORY_ID, STATUS_HISTORY_ID, STATUS_ID, LoadedConfig, Operation, ParamSpec
+from gateway.catalog import (
+    LOGS_HISTORY_ID,
+    RETURN_LOGS_AFTER_TIMEZONE_ERROR,
+    STATUS_HISTORY_ID,
+    STATUS_ID,
+    LoadedConfig,
+    Operation,
+    ParamSpec,
+)
+from gateway.iana_tz import evaluate_timezone_check, extract_board_timezone
 from gateway.logs_history import (
     LOGS_HISTORY_TIME_PARAMS,
     bind_logs_history_times,
@@ -63,6 +73,8 @@ TOOL_ERRORS = frozenset(
         # 读操作：命令已写出且设备非零退出。冻结 0.4.8 第 10.6、15 节正式列入读侧
         # exec_failed。不得把空 stdout 做成成功空窗；不得把设备 stderr/stdout 原文回给模型。
         "exec_failed",
+        # 0.4.10：仅 logs-history。不一致或无法核对且确认参数不是 true。
+        "timezone_check_failed",
     }
 )
 
@@ -90,6 +102,20 @@ def public_param(spec: ParamSpec) -> dict[str, Any]:
     if spec.max_length is not None:
         body["max_length"] = spec.max_length
     return body
+
+
+@dataclass
+class WithheldLogsEntry:
+    """因时区核对未通过而扣在内存里的一批 logs-history 结果。不落盘。"""
+
+    log_id: str
+    lines: int
+    contains: str | None
+    since_utc: int
+    until_utc: int
+    time_via_minutes: int | None
+    timezone_check: str
+    payload: dict[str, Any]
 
 
 class RateLimiter:
@@ -132,6 +158,8 @@ class ReadService:
         self._on_status_success = on_status_success
         self._rates = RateLimiter()
         self._devices = {d.alias: d for d in loaded.devices}
+        # 每台设备最多保留最近一批因时区核对扣下的 logs-history（规格第 10.3 节）。
+        self._withheld_logs: dict[str, WithheldLogsEntry] = {}
 
     def _audit(self, **fields: Any) -> None:
         if self._audit_append is None:
@@ -173,17 +201,18 @@ class ReadService:
                 and age <= gw.max_snapshot_age_seconds
             )
             stale = age is not None and age > gw.stale_after_seconds
-            items.append(
-                {
-                    "alias": device.alias,
-                    "profile": device.profile,
-                    "enabled": device.enabled,
-                    "reachable": bool(runtime["reachable"]) if runtime else False,
-                    "status_collected_at": collected,
-                    "stale": stale,
-                    "snapshot_usable": bool(snapshot_usable),
-                }
-            )
+            item: dict[str, Any] = {
+                "alias": device.alias,
+                "profile": device.profile,
+                "enabled": device.enabled,
+                "reachable": bool(runtime["reachable"]) if runtime else False,
+                "status_collected_at": collected,
+                "stale": stale,
+                "snapshot_usable": bool(snapshot_usable),
+            }
+            if device.expected_timezone is not None:
+                item["expected_timezone"] = device.expected_timezone
+            items.append(item)
         return {"devices": items}
 
     async def list_operations(self, device: Any) -> dict[str, Any]:
@@ -333,10 +362,76 @@ class ReadService:
             "raw_excerpt": redact_text(excerpt),
         }
 
+    def _logs_history_confirm(self, bound: dict[str, Any]) -> bool:
+        return bound.get(RETURN_LOGS_AFTER_TIMEZONE_ERROR) is True
+
+    def _withheld_key_match(self, entry: WithheldLogsEntry, bound: dict[str, Any]) -> bool:
+        contains = bound["contains"] if type(bound.get("contains")) is str else None
+        if entry.log_id != bound.get("log_id"):
+            return False
+        if entry.lines != int(bound["lines"]):
+            return False
+        if entry.contains != contains:
+            return False
+        via = bound.get("_time_via_minutes")
+        if via is not None:
+            # 确认用 minutes：仅当扣下那一次也用相同 minutes 才命中。
+            return entry.time_via_minutes is not None and entry.time_via_minutes == via
+        # 确认用绝对 UTC：与扣下时实际窗口相同才命中。
+        return (
+            int(bound["since_utc"]) == entry.since_utc
+            and int(bound["until_utc"]) == entry.until_utc
+        )
+
+    def _store_withheld(
+        self,
+        alias: str,
+        bound: dict[str, Any],
+        timezone_check: str,
+        payload: dict[str, Any],
+    ) -> None:
+        contains = bound["contains"] if type(bound.get("contains")) is str else None
+        self._withheld_logs[alias] = WithheldLogsEntry(
+            log_id=str(bound["log_id"]),
+            lines=int(bound["lines"]),
+            contains=contains,
+            since_utc=int(bound["since_utc"]),
+            until_utc=int(bound["until_utc"]),
+            time_via_minutes=bound.get("_time_via_minutes"),
+            timezone_check=timezone_check,
+            payload=payload,
+        )
+
+    def _take_withheld_if_match(self, alias: str, bound: dict[str, Any]) -> dict[str, Any] | None:
+        entry = self._withheld_logs.get(alias)
+        if entry is None:
+            return None
+        if not self._withheld_key_match(entry, bound):
+            return None
+        # 命中：直接返回扣下时那一批；窗口不改成确认时刻重算值。
+        body = dict(entry.payload)
+        body["timezone_check"] = entry.timezone_check
+        return body
+
     async def _read_live_generic(self, alias: str, op: Operation, bound: dict[str, Any], freshness: str) -> dict[str, Any]:
         # logs / logs-history / status-history 等 live_only 读操作
         if freshness != "live":
             return error_result("invalid_params")
+
+        if op.id == LOGS_HISTORY_ID:
+            confirm = self._logs_history_confirm(bound)
+            device = self._devices[alias]
+            expected = device.expected_timezone
+            if confirm:
+                cached = self._take_withheld_if_match(alias, bound)
+                if cached is not None:
+                    self._audit(alias=alias, operation_id=op.id, result="timezone_withheld_hit")
+                    return cached
+            if expected is None and not confirm:
+                # 未登记且未确认：不发起 SSH。
+                self._audit(alias=alias, operation_id=op.id, error="timezone_check_failed")
+                return error_result("timezone_check_failed", timezone_check="unverifiable")
+
         rendered: dict[str, str] = {}
         template: str | tuple[str, ...]
         if op.id == STATUS_HISTORY_ID:
@@ -429,6 +524,7 @@ class ReadService:
     def _finish_logs_history(
         self, alias: str, op: Operation, bound: dict[str, Any], result: ExecResult
     ) -> dict[str, Any]:
+        # 时区核对只在命令成功且 stdout 解析合格之后。失败路径不得改成 timezone_check_failed。
         formatted = format_logs_history(
             result.text,
             since_utc=int(bound["since_utc"]),
@@ -459,8 +555,22 @@ class ReadService:
         if formatted.lines_before_filter is not None:
             payload["lines_before_filter"] = formatted.lines_before_filter
             payload["lines_after_filter"] = formatted.lines_after_filter
-        self._audit(alias=alias, operation_id=op.id, result="ok")
-        return payload
+
+        device = self._devices[alias]
+        board = extract_board_timezone(result.stderr_text)
+        check = evaluate_timezone_check(device.expected_timezone, board)
+        confirm = self._logs_history_confirm(bound)
+        payload["timezone_check"] = check
+        if check == "matched":
+            self._audit(alias=alias, operation_id=op.id, result="ok")
+            return payload
+        # mismatched / unverifiable：扣下日志；确认后成功返回（不含 error）。
+        self._store_withheld(alias, bound, check, payload)
+        if confirm:
+            self._audit(alias=alias, operation_id=op.id, result="ok_timezone_override")
+            return payload
+        self._audit(alias=alias, operation_id=op.id, error="timezone_check_failed")
+        return error_result("timezone_check_failed", timezone_check=check)
 
     def _finish_status_history(
         self, alias: str, op: Operation, bound: dict[str, Any], result: ExecResult

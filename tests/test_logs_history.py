@@ -52,6 +52,7 @@ PRODUCTION_HISTORY_OP = {
         {"name": "until_utc", "type": "int", "min": 0, "max": 4102444800000},
         {"name": "lines", "type": "int", "min": 1, "max": 500, "default": 200},
         {"name": "contains", "type": "gateway_filter", "max_length": 64},
+        {"name": "return_logs_after_timezone_error", "type": "bool", "default": False},
     ],
 }
 
@@ -279,7 +280,7 @@ async def test_tool_keep_tail_over_max_output_sets_truncated_and_next_until(tmp_
             body = await service.read_device(
                 "line-a-controller",
                 "logs-history",
-                {"log_id": "app", "since_utc": start, "until_utc": until, "lines": 500},
+                {"log_id": "app", "since_utc": start, "until_utc": until, "lines": 500, "return_logs_after_timezone_error": True},
                 freshness="live",
             )
             assert "error" not in body, body
@@ -338,7 +339,7 @@ async def test_tool_keep_tail_mid_line_exact_limit_sets_truncated_and_next_until
             body = await service.read_device(
                 "line-a-controller",
                 "logs-history",
-                {"log_id": "app", "since_utc": start, "until_utc": until, "lines": 500},
+                {"log_id": "app", "since_utc": start, "until_utc": until, "lines": 500, "return_logs_after_timezone_error": True},
                 freshness="live",
             )
             assert "error" not in body, body
@@ -506,7 +507,7 @@ async def test_minutes_renders_single_command_shape(tmp_path: Path) -> None:
             body = await service.read_device(
                 "line-a-controller",
                 "logs-history",
-                {"log_id": "app", "minutes": 5},
+                {"log_id": "app", "minutes": 5, "return_logs_after_timezone_error": True},
                 freshness="live",
             )
             assert "error" not in body, body
@@ -568,7 +569,7 @@ async def test_production_command_form_and_process_observer(tmp_path: Path) -> N
             body = await service.read_device(
                 "line-a-controller",
                 "logs-history",
-                {"log_id": log_id, "since_utc": since, "until_utc": until},
+                {"log_id": log_id, "since_utc": since, "until_utc": until, "return_logs_after_timezone_error": True},
             )
             assert "error" not in body, body
             assert body["coverage"] == "unknown"
@@ -596,11 +597,11 @@ async def test_three_parse_errors_via_fake_ssh(tmp_path: Path) -> None:
         # 这里缺前缀与乱序走工具层。
         try:
             missing = await service.read_device(
-                "line-a-controller", "logs-history", {"log_id": "app", "since_utc": 1, "until_utc": 2}
+                "line-a-controller", "logs-history", {"log_id": "app", "since_utc": 1, "until_utc": 2, "return_logs_after_timezone_error": True}
             )
             assert missing == {"error": "parse_error"}
             ordered = await service.read_device(
-                "line-a-controller", "logs-history", {"log_id": "app", "since_utc": 3, "until_utc": 4}
+                "line-a-controller", "logs-history", {"log_id": "app", "since_utc": 3, "until_utc": 4, "return_logs_after_timezone_error": True}
             )
             assert ordered == {"error": "parse_error"}
         finally:
@@ -636,7 +637,7 @@ async def test_truncated_without_next_until_via_tool(tmp_path: Path) -> None:
         service = ReadService(loaded, store, ssh, now_fn=lambda: 1_700_000_000)
         try:
             body = await service.read_device(
-                "line-a-controller", "logs-history", {"log_id": "app", "since_utc": 1, "until_utc": 2}
+                "line-a-controller", "logs-history", {"log_id": "app", "since_utc": 1, "until_utc": 2, "return_logs_after_timezone_error": True}
             )
             assert body == {"error": "parse_error"}
             assert "next_until_utc" not in body
@@ -673,10 +674,44 @@ async def test_pagination_counts_against_ssh_rate_limit(tmp_path: Path) -> None:
     t0, t1 = 1_700_000_000_000, 1_700_000_000_100
     first = f"log show app --since {t0} --until {t1 + 1} --lines 200"
     server.recorder.responses[first] = _lines((t0, "a"), (t1, "b")).encode()
+    # 时区核对 matched 时不扣内存；第二页相同窗口仍须再 SSH，从而计入限流。
+    server.recorder.stderr_responses[first] = b"board_timezone=Asia/Shanghai\n"
     try:
-        _loaded, store, ssh, service, _now = await _boot(
-            tmp_path, server, gateway_overrides={"ssh_reads_per_minute": 1}
+        root = tmp_path / "rate-cfg"
+        from tests.conftest import device_dict, default_gateway_dict, default_profile_dict
+        import yaml
+        from gateway.catalog import load_config
+        from gateway.store import Store
+        from gateway.ssh_exec import SshManager
+        from gateway.tools import ReadService
+
+        data_dir = root / "data"
+        data_dir.mkdir(parents=True)
+        raw = default_gateway_dict(data_dir)
+        raw["ssh_reads_per_minute"] = 1
+        device = device_dict(
+            host=server.host,
+            port=server.port,
+            identity_file=server.client_key_path,
+            control_identity_file=server.client_control_key_path,
+            host_key_fingerprint=server.fingerprint,
         )
+        device["expected_timezone"] = "Asia/Shanghai"
+        config_dir = root / "cfg"
+        config_dir.mkdir(parents=True)
+        (config_dir / "gateway.yaml").write_text(yaml.safe_dump(raw, allow_unicode=True), encoding="utf-8")
+        (config_dir / "devices.yaml").write_text(
+            yaml.safe_dump({"devices": [device]}, allow_unicode=True), encoding="utf-8"
+        )
+        profiles = config_dir / "profiles"
+        profiles.mkdir()
+        (profiles / "controller-v1.yaml").write_text(
+            yaml.safe_dump(default_profile_dict(), allow_unicode=True), encoding="utf-8"
+        )
+        loaded = load_config(config_dir)
+        store = await Store.open(Path(loaded.gateway.data_dir))
+        ssh = SshManager(loaded.devices, loaded.gateway)
+        service = ReadService(loaded, store, ssh, now_fn=lambda: 1_700_000_000)
         try:
             first_body = await service.read_device(
                 "line-a-controller",
@@ -684,6 +719,7 @@ async def test_pagination_counts_against_ssh_rate_limit(tmp_path: Path) -> None:
                 {"log_id": "app", "since_utc": t0, "until_utc": t1 + 1},
             )
             assert "error" not in first_body
+            assert first_body.get("timezone_check") == "matched"
             page = await service.read_device(
                 "line-a-controller",
                 "logs-history",
@@ -726,7 +762,7 @@ async def test_wide_window_timeout_is_tool_timeout_not_uncertain(tmp_path: Path)
             body = await service.read_device(
                 "line-a-controller",
                 "logs-history",
-                {"log_id": "app", "since_utc": since, "until_utc": until},
+                {"log_id": "app", "since_utc": since, "until_utc": until, "return_logs_after_timezone_error": True},
             )
             assert body == {"error": "timeout"}
             assert "uncertain" not in body
@@ -753,7 +789,7 @@ async def test_wide_window_can_return_in_time_on_fake_device(tmp_path: Path) -> 
             body = await service.read_device(
                 "line-a-controller",
                 "logs-history",
-                {"log_id": "app", "since_utc": since, "until_utc": until},
+                {"log_id": "app", "since_utc": since, "until_utc": until, "return_logs_after_timezone_error": True},
             )
             assert "error" not in body, body
             assert "wide" in body["text"]
@@ -790,7 +826,7 @@ async def test_freshness_cache_rejected_for_logs_history(tmp_path: Path) -> None
             body = await service.read_device(
                 "line-a-controller",
                 "logs-history",
-                {"log_id": "app", "minutes": 1},
+                {"log_id": "app", "minutes": 1, "return_logs_after_timezone_error": True},
                 freshness="cache",
             )
             assert body == {"error": "invalid_params"}
@@ -817,7 +853,7 @@ async def test_device_nonzero_empty_stdout_is_exec_failed_not_empty_window(tmp_p
             body = await service.read_device(
                 "line-a-controller",
                 "logs-history",
-                {"log_id": "app", "since_utc": 1, "until_utc": 2, "lines": 500},
+                {"log_id": "app", "since_utc": 1, "until_utc": 2, "lines": 500, "return_logs_after_timezone_error": True},
             )
             assert body == {"error": "exec_failed"}
             assert "text" not in body

@@ -14,6 +14,7 @@ from typing import Any
 import yaml
 
 from gateway.errors import ConfigError
+from gateway.iana_tz import is_valid_iana_timezone
 from gateway.paths import (
     identity_file_is_readable_path,
     require_absolute_outside_workspace,
@@ -74,6 +75,7 @@ DEVICE_ALLOWED_KEYS = frozenset(
         "enabled",
         "control_username",
         "control_identity_file",
+        "expected_timezone",
     }
 )
 
@@ -301,6 +303,9 @@ class DeviceConfig:
     control_identity_file: str | None = None
     """控制私钥的绝对路径，必须在工作区外，且不得与只读私钥相同。不进仓库，不进 gateway.yaml。不读取内容。单位：路径。"""
 
+    expected_timezone: str | None = None
+    """这台设备应当使用的 IANA 时区名（可选）。省略不默认任何时区。写了但不是合法 IANA 名则启动失败。只作时区核对对照值，不进入命令。"""
+
 
 def load_yaml_file(path: Path) -> Any:
     if not path.is_file():
@@ -410,6 +415,11 @@ def parse_devices_yaml(raw: Any) -> tuple[DeviceConfig, ...]:
         fingerprint = _require_str(item["host_key_fingerprint"], f"{prefix}.host_key_fingerprint")
         profile = _require_str(item["profile"], f"{prefix}.profile")
         enabled = _require_bool(item["enabled"], f"{prefix}.enabled") if "enabled" in item else True
+        expected_timezone: str | None = None
+        if "expected_timezone" in item:
+            expected_timezone = _require_str(item["expected_timezone"], f"{prefix}.expected_timezone")
+            if not is_valid_iana_timezone(expected_timezone):
+                raise ConfigError(f"{prefix}.expected_timezone 必须是合法的 IANA 时区名")
         devices.append(
             DeviceConfig(
                 alias=alias,
@@ -422,6 +432,7 @@ def parse_devices_yaml(raw: Any) -> tuple[DeviceConfig, ...]:
                 enabled=enabled,
                 control_username=control_username,
                 control_identity_file=control_identity_file,
+                expected_timezone=expected_timezone,
             )
         )
     return tuple(devices)
