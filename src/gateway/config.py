@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import os
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -76,6 +77,7 @@ DEVICE_ALLOWED_KEYS = frozenset(
         "control_username",
         "control_identity_file",
         "expected_timezone",
+        "aliases",
     }
 )
 
@@ -131,6 +133,37 @@ def _require_str(raw: Any, field: str, *, allow_empty: bool = False) -> str:
     if not allow_empty and not raw.strip():
         raise ConfigError(f"{field} 不能为空")
     return raw
+
+
+def _contains_control_char(text: str) -> bool:
+    """任一字符 Unicode 类别为 Cc 则视为控制字符（规格第 8.2 节）。"""
+
+    return any(unicodedata.category(ch) == "Cc" for ch in text)
+
+
+def _require_device_name(raw: Any, field: str) -> str:
+    """校验主 alias 或 aliases 元素：必须是非空字符串，无首尾空白，无 Cc 控制字符。"""
+
+    if type(raw) is not str:
+        raise ConfigError(f"{field} 必须是字符串")
+    if not raw:
+        raise ConfigError(f"{field} 不能为空")
+    if raw != raw.strip():
+        raise ConfigError(f"{field} 不得含首尾空白")
+    if _contains_control_char(raw):
+        raise ConfigError(f"{field} 不得含控制字符")
+    return raw
+
+
+def device_name_index(devices: tuple["DeviceConfig", ...]) -> dict[str, "DeviceConfig"]:
+    """按主 alias 与 aliases 精确查表；命中后调用方应一律使用返回设备的主 alias。"""
+
+    index: dict[str, DeviceConfig] = {}
+    for device in devices:
+        index[device.alias] = device
+        for name in device.aliases:
+            index[name] = device
+    return index
 
 
 def split_approval_listen(value: str) -> tuple[str, int]:
@@ -274,7 +307,7 @@ class DeviceConfig:
     """一台设备的连接配置，对应 devices.yaml 中的一项。"""
 
     alias: str
-    """AI 使用的唯一设备名。工具不接受临时 IP。"""
+    """AI 使用的唯一主设备名。工具不接受临时 IP。可通过 aliases 登记别称。"""
 
     host: str
     """设备地址。不得出现在工具返回里。单位：主机名或地址。"""
@@ -305,6 +338,9 @@ class DeviceConfig:
 
     expected_timezone: str | None = None
     """这台设备应当使用的 IANA 时区名（可选）。省略不默认任何时区。写了但不是合法 IANA 名则启动失败。只作时区核对对照值，不进入命令。"""
+
+    aliases: tuple[str, ...] = ()
+    """同一台设备的其他常用识别名（可选）。省略或空元组视同未登记。不自动暴露 port；仅人工写入的名字对 AI 可见。不进入 SSH 命令。"""
 
 
 def load_yaml_file(path: Path) -> Any:
@@ -373,7 +409,7 @@ def parse_devices_yaml(raw: Any) -> tuple[DeviceConfig, ...]:
         raise ConfigError("devices.yaml 必须包含非空的 devices 列表")
 
     devices: list[DeviceConfig] = []
-    seen: set[str] = set()
+    seen_names: dict[str, str] = {}
     for index, item in enumerate(items):
         prefix = f"devices[{index}]"
         if not isinstance(item, dict):
@@ -393,10 +429,24 @@ def parse_devices_yaml(raw: Any) -> tuple[DeviceConfig, ...]:
             if required not in item:
                 raise ConfigError(f"{prefix}.{required} 必填")
 
-        alias = _require_str(item["alias"], f"{prefix}.alias")
-        if alias in seen:
-            raise ConfigError(f"设备 alias 重复：不得使用重复名称")
-        seen.add(alias)
+        alias = _require_device_name(item["alias"], f"{prefix}.alias")
+        aliases: tuple[str, ...] = ()
+        if "aliases" in item:
+            raw_aliases = item["aliases"]
+            if type(raw_aliases) is not list:
+                raise ConfigError(f"{prefix}.aliases 必须是列表")
+            parsed_aliases: list[str] = []
+            for j, elem in enumerate(raw_aliases):
+                parsed_aliases.append(_require_device_name(elem, f"{prefix}.aliases[{j}]"))
+            aliases = tuple(parsed_aliases)
+
+        for name, where in ((alias, f"{prefix}.alias"), *((a, f"{prefix}.aliases") for a in aliases)):
+            if name in seen_names:
+                raise ConfigError(
+                    f"设备名称重复：{where} 与 {seen_names[name]} 都使用了相同名称"
+                )
+            seen_names[name] = where
+
         host = _require_str(item["host"], f"{prefix}.host")
         port = _require_int(item["port"], f"{prefix}.port", minimum=1) if "port" in item else 22
         if port > 65535:
@@ -433,6 +483,7 @@ def parse_devices_yaml(raw: Any) -> tuple[DeviceConfig, ...]:
                 control_username=control_username,
                 control_identity_file=control_identity_file,
                 expected_timezone=expected_timezone,
+                aliases=aliases,
             )
         )
     return tuple(devices)

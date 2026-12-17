@@ -15,6 +15,7 @@ from collections import defaultdict, deque
 from collections.abc import Callable
 from typing import Any
 
+from gateway.config import device_name_index
 from gateway.catalog import (
     LOGS_HISTORY_ID,
     RETURN_LOGS_AFTER_TIMEZONE_ERROR,
@@ -157,7 +158,7 @@ class ReadService:
         self._on_status_failure = on_status_failure
         self._on_status_success = on_status_success
         self._rates = RateLimiter()
-        self._devices = {d.alias: d for d in loaded.devices}
+        self._devices = device_name_index(loaded.devices)
         # 每台设备最多保留最近一批因时区核对扣下的 logs-history（规格第 10.3 节）。
         self._withheld_logs: dict[str, WithheldLogsEntry] = {}
 
@@ -212,6 +213,8 @@ class ReadService:
             }
             if device.expected_timezone is not None:
                 item["expected_timezone"] = device.expected_timezone
+            if device.aliases:
+                item["aliases"] = list(device.aliases)
             items.append(item)
         return {"devices": items}
 

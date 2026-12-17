@@ -171,6 +171,13 @@ class LoadedConfig:
     devices: tuple[DeviceConfig, ...]
     profiles: dict[str, Profile]
 
+    def resolve_device(self, name: str) -> DeviceConfig | None:
+        """按主 alias 或 aliases 精确查找设备；未命中返回 None。"""
+
+        from gateway.config import device_name_index
+
+        return device_name_index(self.devices).get(name)
+
 
 def _reject_if_forbidden(text: str, field: str) -> None:
     hit = evaluate_forbidden(text)

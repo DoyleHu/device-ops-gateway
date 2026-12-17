@@ -32,10 +32,12 @@ def device_dict(
     enabled: bool = True,
     control_username: str = "ops-control",
     control_identity_file: str | Path,
+    aliases: list[str] | None = None,
+    expected_timezone: str | None = None,
 ) -> dict:
     """构造一条符合第 8.2 节字段的设备记录。"""
 
-    return {
+    item = {
         "alias": alias,
         "host": host,
         "port": port,
@@ -47,6 +49,11 @@ def device_dict(
         "profile": profile,
         "enabled": enabled,
     }
+    if aliases is not None:
+        item["aliases"] = aliases
+    if expected_timezone is not None:
+        item["expected_timezone"] = expected_timezone
+    return item
 
 
 def default_gateway_dict(data_dir: Path, **overrides) -> dict:

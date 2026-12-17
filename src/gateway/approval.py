@@ -21,6 +21,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from gateway.catalog import STATUS_ID, LoadedConfig
+from gateway.config import device_name_index
 from gateway.parse import parse_status
 from gateway.redact import redact_text, redact_value
 from gateway.runtime_log import RuntimeLog
@@ -190,7 +191,7 @@ class ControlService:
         self._ssh = ssh
         self._now = now_fn or time.time
         self._audit_append = audit_append
-        self._devices = {d.alias: d for d in loaded.devices}
+        self._devices = device_name_index(loaded.devices)
         self._inflight: dict[str, asyncio.Task[None]] = {}
         self._written_at: dict[str, float] = {}
         self._waiters: dict[str, set[asyncio.Event]] = {}
@@ -249,6 +250,8 @@ class ControlService:
             return error_result("unknown_device")
         if not dev.enabled:
             return error_result("device_disabled")
+        # 入口归一化：之后一律使用主 alias（规格第 10.7 节）
+        device = dev.alias
 
         profile = self._loaded.profiles[dev.profile]
         op = profile.operation(operation_id)
